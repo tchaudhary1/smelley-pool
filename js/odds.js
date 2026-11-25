@@ -59,10 +59,11 @@ export function oddsProblems(games) {
   return out;
 }
 
-// The five pool days (Thursday through Monday) as ESPN dates, from that Thursday (YYYY-MM-DD).
+// The pool days as ESPN dates, from that Thursday (YYYY-MM-DD): Thursday through Monday, plus the
+// Wednesday before (Thanksgiving week and other holiday slates put a game there).
 export function weekDates(thursday) {
   const d0 = new Date(thursday + 'T12:00:00Z');
-  return [0, 1, 2, 3, 4].map(i => new Date(d0.getTime() + i * 864e5).toISOString().slice(0, 10).replace(/-/g, ''));
+  return [-1, 0, 1, 2, 3, 4].map(i => new Date(d0.getTime() + i * 864e5).toISOString().slice(0, 10).replace(/-/g, ''));
 }
 
 // ---------------------------------------------------------------- ESPN matching
