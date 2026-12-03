@@ -81,12 +81,13 @@ export async function espnEvents(league, dates, fetchJson = getJson) {
 }
 
 // aliases: { NFL: { sheetName: espnName }, CFB: {...} }. Sheet capitalization flips with the home
-// team (OHIO ST. vs Ohio St.), so aliases match any case.
+// team (OHIO ST. vs Ohio St.), and periods come and go, so aliases match on the normalized name.
 // If no game has both teams, a game where one team matches exactly and the other is within two
 // letters of the sheet's spelling counts (typos like "PHILADEPHIA"); it comes back with .typo set.
 export function findEvent(events, a, b, league, aliases = {}) {
-  const ci = Object.fromEntries(Object.entries(aliases[league] || {}).map(([k, v]) => [k.toLowerCase(), v]));
-  const ka = norm(ci[a.toLowerCase()] ?? a), kb = norm(ci[b.toLowerCase()] ?? b);
+  // Alias keys match ignoring case, periods and apostrophes ("Jacksonville St" finds "JACKSONVILLE ST.").
+  const ci = Object.fromEntries(Object.entries(aliases[league] || {}).map(([k, v]) => [norm(k), v]));
+  const ka = norm(ci[norm(a)] ?? a), kb = norm(ci[norm(b)] ?? b);
   const shape = (e, sport, ca, cb) => ({ id: e.id, sport, kickoff: e.date,
     espnFav: ca.team.abbreviation, espnDog: cb.team.abbreviation,
     favLogo: ca.team.logo, dogLogo: cb.team.logo,
