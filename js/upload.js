@@ -57,7 +57,7 @@ export function parsePickRows(rows, week, fileName = 'file') {
     const e = { name, conf: {}, tiebreaker: null, errors: [], warnings: [], file: fileName };
     if (!isName(name)) e.errors.push(`row has picks but no valid name ("${raw.slice(0, 30)}")`);
     if (name && raw.trim() !== name) e.warnings.push('name had odd characters that were removed');
-    const gamesUsed = new Map();
+    const gamesUsed = new Map(), missing = [];
     for (let c = 10; c >= 1; c--) {
       let v = toInt(r[confCol[c]]);
       // "1 4 1": digits typed with spaces. Read as 141 if that's on the sheet, and say so.
@@ -65,7 +65,7 @@ export function parsePickRows(rows, week, fileName = 'file') {
       if (Number.isNaN(v) && /^\d(\s+\d)+$/.test(spaced) && side.has(Number(spaced.replace(/\s+/g, '')))) {
         v = Number(spaced.replace(/\s+/g, '')); e.warnings.push(`confidence ${c}: "${spaced}" read as #${v}`);
       }
-      if (v == null) { e.errors.push(`no pick for confidence ${c}`); continue; }
+      if (v == null) { missing.push(c); continue; }
       if (Number.isNaN(v)) { e.errors.push(`confidence ${c}: "${String(r[confCol[c]]).slice(0, 12)}" isn't a pool number`); continue; }
       if (!side.has(v)) { e.errors.push(`confidence ${c}: #${v} isn't on this week's sheet`); continue; }
       const gk = side.get(v);
@@ -73,9 +73,12 @@ export function parsePickRows(rows, week, fileName = 'file') {
       gamesUsed.set(gk, c);
       e.conf[c] = v;
     }
+    // Some picks sent early (say, for a Thursday game) and the rest to come: a partial card.
+    if (missing.length === 10) e.errors.push('no picks in this row');
+    else if (missing.length) { e.partial = true; e.warnings.push(`partial card: ${10 - missing.length} of 10 picks so far (missing ${missing.join(', ')}); upload the full sheet when it's in`); }
     if (tbCol >= 0) {
       const t = toInt(r[tbCol]);
-      if (t == null) e.warnings.push('no tiebreaker');
+      if (t == null) { if (!e.partial) e.warnings.push('no tiebreaker'); }
       else if (Number.isNaN(t) || t < 0 || t > 200) e.warnings.push(`tiebreaker "${String(r[tbCol]).slice(0, 10)}" ignored (expected 0–200)`);
       else e.tiebreaker = t;
     }

@@ -255,6 +255,7 @@ export const HELP = [
   { group: 'For Tarun (admin)', admin: true, topics: [
     { id: 'upload', title: 'Uploading picks and standings', keys: 'upload admin xls picks totals workbook validate duplicate', body: `
       <p>On the <b>Upload</b> tab, drop in pick sheets (one or several <code>.xls</code> files, including a whole-league sheet), the yearly totals workbook, or next week's odds sheet (see <b>Starting a new week</b>). Nothing is saved until you check the preview and tap <b>Save</b>.</p>
+      <p>A <b>partial card</b> (some picks sent early, say for the Thursday game, with the rest to come) loads with a warning. Its picks track live, and the missing ones count as a coin flip in Expected and the win odds. Upload the full sheet later and it shows as "changed".</p>
       <ul><li>Each entry is marked <b>new</b>, <b>changed</b> (with exactly what changed), <b>already loaded</b> (identical, skipped) or <b>rejected</b> (with the reason).</li>
       <li>Pick checks: 10 picks, confidences 10–1, every pool number on this week's sheet, no two picks from the same game, no duplicate names, tiebreaker 0–200.</li>
       <li>Totals checks: scores 0–55, no duplicate names. Past-week score changes and entries that would disappear are flagged, and you have to tick a box to confirm them.</li>

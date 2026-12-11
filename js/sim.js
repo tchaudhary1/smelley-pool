@@ -46,7 +46,11 @@ export function simulateWeek(week, live, model, entries, N = 5000, field = null,
     pFav[i] = st.pFav ?? 0.5;
   });
   const E = entries.map(e => ({ ...e, legs: Object.entries(e.conf || {}).map(([c, no]) => { const h = idx.get(no); return h ? [h[0], h[1], +c] : null; }).filter(Boolean) }))
-    .map(e => ({ ...e, picked: e.legs.length > 0, official: e.group === 'family' && e.legs.length > 0 }));
+    .map(e => ({ ...e, picked: e.legs.length > 0, official: e.group === 'family' && e.legs.length > 0 }))
+    // Partial card (fewer than 10 picks so far): the missing confidence points are projected from the
+    // field model, scaled to the share of the 55 they represent.
+    .map(e => { const n = Object.keys(e.conf || {}).length; const have = Object.keys(e.conf || {}).reduce((a, c) => a + +c, 0);
+      return { ...e, partial: e.picked && n < 10, restShare: e.picked && n < 10 ? (55 - have) / 55 : 0 }; });
   const off = E.map((e, k) => e.official ? k : -1).filter(k => k >= 0);
   const fam = E.map((e, k) => e.group === 'family' ? k : -1).filter(k => k >= 0);
   const shadowK = E.findIndex(e => e.group === 'shadow');
@@ -76,7 +80,9 @@ export function simulateWeek(week, live, model, entries, N = 5000, field = null,
     for (const i of open) outcome.get(i)[s] = cov[i];
     for (let k = 0; k < E.length; k++) {
       const e = E[k];
-      if (e.picked) { let t = 0; for (const [i, side, c] of e.legs) if (cov[i] === side) t += c; scores[k][s] = t; }
+      if (e.picked) { let t = 0; for (const [i, side, c] of e.legs) if (cov[i] === side) t += c;
+        if (e.partial) t += Math.round(e.restShare * draw(field?.proj.get(e.name) || { mean: field?.L ?? 25, sd: field?.S ?? 9 }));
+        scores[k][s] = t; }
       else if (field && e.group === 'family' && field.proj.get(e.name)) scores[k][s] = draw(field.proj.get(e.name));
     }
     if (!field) continue;
@@ -107,13 +113,13 @@ export function simulateWeek(week, live, model, entries, N = 5000, field = null,
   const beat = (a, b, mask) => { let t = 0, n = 0; for (let s = 0; s < N; s++) { if (mask && !mask(s)) continue; n++; const x = scores[a][s], y = scores[b][s]; t += x > y ? 1 : x === y ? 0.5 : 0; } return n ? t / n : null; };
   const topQ = Math.ceil(nLeague / 4);
 
-  const res = { n: N, openGames: open.length, leagueSize: nLeague, entries: E.map((e, k) => ({ key: e.key, label: e.label, official: e.official, group: e.group, picked: e.picked,
+  const res = { n: N, openGames: open.length, leagueSize: nLeague, entries: E.map((e, k) => ({ key: e.key, label: e.label, official: e.official, group: e.group, picked: e.picked, partial: e.partial,
     mean: mean(scores[k]), p10: q(scores[k], 0.1), p50: q(scores[k], 0.5), p90: q(scores[k], 0.9), pWin: off.length >= 2 && e.official ? mean(winShare[k]) : null,
     league: wRank.has(k) ? { weekRank: q(wRank.get(k), 0.5), pTop10: frac(wRank.get(k), r => r <= 10), pTopQ: frac(wRank.get(k), r => r <= topQ),
       seasonRank: e.group === 'shadow' ? null : q(sRank.get(k), 0.5), seasonRankNow: e.group === 'shadow' ? null : null, pSeasonTop10: e.group === 'shadow' ? null : frac(sRank.get(k), r => r <= 10) } : null })), h2h: {} };
   for (let a = 0; a < E.length; a++) for (let b = 0; b < E.length; b++) if (a !== b && E[a].picked && E[b].picked) (res.h2h[E[a].key] ??= {})[E[b].key] = beat(a, b);
   if (field && fam.length) res.familyVsLeague = { famAvg: mean(famAvg), lgAvg: mean(lgAvg), pFamAhead: frac(Array.from(famAvg).map((v, s) => v - lgAvg[s]), d => d > 0),
-    famBestRank: q(famBestRank, 0.5), pFamTop10: frac(famBestRank, r => r <= 10), projectedMembers: fam.filter(k => !E[k].picked).map(k => E[k].key) };
+    famBestRank: q(famBestRank, 0.5), pFamTop10: frac(famBestRank, r => r <= 10), projectedMembers: fam.filter(k => !E[k].picked).map(k => E[k].key), partialMembers: fam.filter(k => E[k].partial).map(k => E[k].key) };
 
   // What-ifs: for each unfinished game someone picked, how each lens moves if the favorite covers vs not.
   const pairs = off.length >= 2 ? null : (off.length === 1 && shadowK >= 0) ? [[off[0], shadowK]] : [];

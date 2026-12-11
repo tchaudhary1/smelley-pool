@@ -21,7 +21,7 @@ export function buildBrief(P) {
     if (!picks) { out.push(`\n${f.short.toUpperCase()}: picks not loaded yet${simE(f.key) ? ` (projected at the league average: about ${f1(simE(f.key).mean)} points)` : ''}.`); continue; }
     const gr = gradeEntry(picks, week, live);
     const se = simE(f.key);
-    const head = `${f.shadow ? "TARUN'S SHADOW CARD (unofficial, not in the league)" : f.short.toUpperCase()}: ${gr.banked} banked, ${gr.liveNow} covering live, max possible ${gr.maxPossible}, expected ${f1(gr.expected)}`
+    const head = `${f.shadow ? "TARUN'S SHADOW CARD (unofficial, not in the league)" : f.short.toUpperCase()}${gr.partial ? ` (PARTIAL CARD: only ${10 - gr.missingConf.length} of 10 picks sent so far; confidence ${gr.missingConf.join(', ')} still to come, so don't treat the card as complete)` : ''}: ${gr.banked} banked, ${gr.liveNow} covering live, max possible ${gr.maxPossible}, expected ${f1(gr.expected)}`
       + (se?.pWin != null ? `, chance to win the family this week ${pc(se.pWin)}` : '')
       + (se?.league ? `, league this week about #${se.league.weekRank} (top-10 week ${pc(se.league.pTop10)})` : '')
       + (se?.league?.seasonRank ? `, projected season rank after this week about #${se.league.seasonRank}` : '') + '.';

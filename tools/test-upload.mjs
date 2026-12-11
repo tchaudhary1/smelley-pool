@@ -30,7 +30,7 @@ const bad = parsePickRows([hdr,
 const by = n => bad.entries.find(e => e.name === n);
 ok(by('alert(1) Bob') && !/[<>]/.test(by('alert(1) Bob').name), 'markup stripped from names');
 ok(by('Dup Game').errors.some(e => /same game/.test(e)), 'same-game picks rejected');
-ok(by('Missing').errors.some(e => /no pick for confidence 8/.test(e)), 'missing pick rejected');
+ok(by('Missing').partial && !by('Missing').errors.length && by('Missing').warnings.some(w => /partial card: 9 of 10.*missing 8/.test(w)), 'missing pick loads as a partial card with a warning');
 ok(by('Offsheet').errors.some(e => /#999/.test(e)) && by('Offsheet').warnings.some(w => /tiebreaker/.test(w)), 'off-sheet number rejected, bad tiebreaker warned');
 ok(by('Text').errors.some(e => /isn't a pool number/.test(e)), 'text in a pick cell rejected');
 ok(bad.entries.some(e => e.errors.some(x => /no valid name/.test(x))), 'nameless row rejected');

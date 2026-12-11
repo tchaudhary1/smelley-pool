@@ -112,7 +112,12 @@ export function gradeEntry(picks, week, live) {
     rows.push({ conf, no, g, side, st, pSide, status, cushion });
   }
   rows.sort((a, b) => b.conf - a.conf);
-  return { banked, lost, expected, maxPossible: banked + maxLeft, liveNow, rows };
+  // A partial card (some picks sent early, the rest still to come): the missing confidence values
+  // are still winnable, and count at a coin flip in the expected score.
+  const missingConf = [10, 9, 8, 7, 6, 5, 4, 3, 2, 1].filter(c => picks?.conf?.[c] == null);
+  const partial = missingConf.length > 0 && missingConf.length < 10;
+  if (partial) for (const c of missingConf) { maxLeft += c; expected += c * 0.5; }
+  return { banked, lost, expected, maxPossible: banked + maxLeft, liveNow, rows, partial, missingConf: partial ? missingConf : [] };
 }
 
 export function indexGames(week) {

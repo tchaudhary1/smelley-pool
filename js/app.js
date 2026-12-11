@@ -569,7 +569,7 @@ function viewGameDay() {
       <div class="who">${avatar(f)}<div>${esc(f.short)}<br><small>${f.shadow ? 'Watson–Tarun' : esc(f.pool)}</small></div></div>
       ${grade ? `<div class="big">${grade.banked}<span> pts banked</span></div>
         <div class="meta"><span>Live +${grade.liveNow}</span><span>Max ${grade.maxPossible}</span><span>Exp ${fmt1(grade.expected)}</span></div>${raceLine(f)}
-        <div class="pips">${pips}</div>` : `<div class="none">Picks not in yet</div>`}
+        <div class="pips">${pips}</div>${grade.partial ? `<div class="muted" style="font-size:12px;margin-top:4px">Partial card: ${10 - grade.missingConf.length} of 10 picks in</div>` : ''}` : `<div class="none">Picks not in yet</div>`}
       <div class="rankline">${season}</div></div>`;
   }).join('');
   $('#main').innerHTML = `${title(`Week ${S.week.week} family scoreboard`, 'Tap anyone for their card')}
@@ -868,6 +868,7 @@ function leagueSection() {
       <div class="race-sub">This week: about #${L.weekRank} of ${n} · top-10 week ${pct(L.pTop10)} · top quarter ${pct(L.pTopQ)}</div>
       <div class="race-sub">${e.group === 'shadow' ? 'Unofficial: ranked as if it were an entry' : `Season: ${now?.rankLabel ?? '–'} now → about #${L.seasonRank} after this week · season top-10 ${pct(L.pSeasonTop10)}`}</div></div></div>`; }).join('');
   const proj = fvl.projectedMembers.map(k => fam(k)?.short).filter(Boolean);
+  const partialNames = (fvl.partialMembers || []).map(k => fam(k)?.short).filter(Boolean);
   const ifs = (sim.leagueWhatifs || []).slice(0, 3).map(w => describeWhatIf(w, S.week, simLabel)).filter(Boolean);
   return `${title('Versus the league', `${n} entries · ${lgPicks ? `${lgPicks} with picks loaded, the rest` : 'other entries'} simulated at the league average`)}
     <div class="grid two">
@@ -875,6 +876,7 @@ function leagueSection() {
         <div class="kv"><div><b>${fmt1(fvl.famAvg)}</b><span>Family average this week (projected)</span></div><div><b>${fmt1(fvl.lgAvg)}</b><span>Everyone else's average</span></div>
           <div><b>${pct(fvl.pFamAhead)}</b><span>Family beats the league average</span></div><div><b>${pct(fvl.pFamTop10)}</b><span>Someone in the family has a top-10 week</span></div></div>
         ${proj.length ? `<p class="note">${esc(proj.join(', '))}: picks not in yet, so they're simulated at the league average (past scores don't predict the next week here). This sharpens as sheets are uploaded.</p>` : ''}
+        ${partialNames.length ? `<p class="note">${esc(partialNames.join(', '))}: only part of the card is in, so the missing picks are simulated at the league average too.</p>` : ''}
         ${ifs.length ? `<h4 class="lg-h">What-ifs</h4>${ifs.map(x => `<div class="whatif clickable" data-game="${x.favNo}">${esc(x.text)}</div>`).join('')}` : ''}</div>
       <div class="panel insight"><h3>📈 Each of us vs the league</h3>${rows || '<p class="muted">Appears once picks are loaded.</p>'}</div>
     </div>`;
@@ -1274,7 +1276,8 @@ function openMember(key) {
       <div class="grow"><b>${esc(sideName(r.g, r.side))} ${sideSpread(r.g, r.side)}</b> <span class="muted">v ${esc(sideName(r.g, r.side === 'fav' ? 'dog' : 'fav'))}</span>
       <small>${r.g.league} · ${r.st.state === 'void' ? `<b class="void-tag">${esc(r.st.detail)}</b>` : r.st.state === 'pre' ? etTime(r.g.espn.kickoff) : `${r.st.favScore}–${r.st.dogScore} ${esc(r.st.detail)}`}${r.cushion != null && r.st.state !== 'pre' ? ` · ${r.cushion > 0 ? 'covering' : 'short'} by ${fmtHalf(Math.abs(r.cushion))}` : ''}</small></div>
       <div class="rt">${r.st.state === 'void' ? '–' : r.st.state === 'post' ? (r.status === 'won' ? `+${r.conf}` : '0') : pct(r.pSide)}<br><span class="muted">${r.st.state === 'void' ? 'swap it' : r.st.state === 'post' ? r.status : 'to cover'}</span></div>
-      ${reactBar(`pick:${S.week.week}:${key}:${r.conf}`)}</div>` : `<div class="pickrow"><span class="cf">${r.conf}</span><div class="grow">Pool #${r.no} isn't on this week's sheet</div></div>`).join('') : `<div class="muted">No picks loaded for week ${S.week.week} yet.</div>`;
+      ${reactBar(`pick:${S.week.week}:${key}:${r.conf}`)}</div>` : `<div class="pickrow"><span class="cf">${r.conf}</span><div class="grow">Pool #${r.no} isn't on this week's sheet</div></div>`).join('')
+      + (grade.partial ? `<p class="muted" style="margin:8px 0 0">Still to come: ${grade.missingConf.join(', ')}. Only part of this card is in so far; the rest counts as a coin flip in Expected and in the win odds until it arrives.</p>` : '') : `<div class="muted">No picks loaded for week ${S.week.week} yet.</div>`;
     return `${modalHead(f.shadow ? 'Shadow card · unofficial' : `League ${row?.rankLabel ?? '–'} of ${T.n}`, `${esc(f.short)}${f.pool ? ` <span class="muted" style="font-size:14px">${esc(f.pool)}</span>` : ''}`, avatar(f, 'lg'))}
       <div class="mb">
         ${f.shadow ? `<p class="note" style="margin-top:0">${esc(f.note)}</p>` : ''}
