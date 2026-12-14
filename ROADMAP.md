@@ -16,6 +16,22 @@ Do this before any other roadmap item, so a fresh agent (or person) can run, fix
 4. **Backup:** a script that exports every Supabase dataset and the chat to the private repo, run
    weekly (the free plan has no restore points).
 
+## Built Dec 14 2026: the bowl pool (agreed Dec 14 2026)
+A **Bowls** tab while the bowl pool runs (mid-December to the title game): rules, picks due (the stages,
+and each family member's status), the family bowl scoreboard (banked, max, expected, league rank and
+odds once the commissioner's bowl matrix is in), "the ladder" (every game, width = points), Bowl Watch,
+the bowl slate, the playoff bracket and "weeks + bowls = the season". Elsewhere: a Game Day strip,
+Bowls and Season columns and a "Weeks + bowls" sort in Standings (the totals workbook's Bowls column
+is read too), a bowl section in the Pick Lab (sheet vs market, family splits, against the crowd), a
+"both pools" panel on any game that's on the weekly sheet and the bowl sheet, bowl pick alerts in
+`notify-games`, bowl facts for the Commentator's answers, and a Help topic. Uploads: one "Bowl pool
+files" box for the bowl odds .doc (amended sheets fill in playoff lines without touching picks), entry
+forms and the bowl matrix (with its official winners, which override ESPN). Code: `js/bowls.js`;
+tests: `node tools/test-bowls.mjs [--espn]` (checks the 2025 matrix grades exactly as the archive).
+Not done: the Commentator's live color commentary on bowl games (it answers bowl questions), a
+shadow card for the bowls, and archiving the season's bowl pool into History (`toHistoryBowls()` in
+js/bowls.js produces the archive's shape for when the 2026 season is archived).
+
 ## Done Oct 13 2026: odds sheet upload on the Upload tab (agreed Sep 29 2026)
 Built as planned below, with one change: the .doc is read by our own small reader (`js/doc.js`, on
 SheetJS's CFB) rather than word-extractor, and `tools/build-week.mjs` now uses it too. Weeks 4–6 rebuilt

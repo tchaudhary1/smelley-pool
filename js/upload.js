@@ -105,6 +105,7 @@ export function parseTotalsRows(rows, fileName = 'file') {
   if (hi < 0) return { members: [], fileErrors: [`${fileName}: couldn't find the header row ("Name", "Week 1", ...). Is this the yearly totals workbook?`], errors: [] };
   const hdr = rows[hi].map(c => String(c).trim());
   const col = {}; hdr.forEach((h, i) => { const m = h.match(/^week\s*(\d+)$/i); if (m && !(m[1] in col)) col[m[1]] = i; });
+  const bowlCol = hdr.findIndex(h => /^bowls?$/i.test(h));   // in bowl season the workbook adds the bowl pool points
   const members = [], errors = [], seen = new Map();
   for (const r of rows.slice(hi + 1)) {
     const name = cleanName(r[0]);
@@ -119,7 +120,9 @@ export function parseTotalsRows(rows, fileName = 'file') {
     const key = name.toLowerCase();
     if (seen.has(key)) { errors.push(`${name} appears twice; kept the first row`); continue; }
     seen.set(key, true);
-    members.push({ name, weeks });
+    const m = { name, weeks };
+    if (bowlCol >= 0) { const b = toInt(r[bowlCol]); if (b != null && !Number.isNaN(b) && b >= 0 && b <= 2000) m.bowls = b; else if (b != null) errors.push(`${name}, bowls: "${String(r[bowlCol]).slice(0, 10)}" isn't a valid bowl score`); }
+    members.push(m);
   }
   const fileErrors = members.length ? [] : [`${fileName}: no entries found.`];
   return { members, fileErrors, errors };
@@ -140,6 +143,7 @@ export function diffTotals(oldMembers = [], newMembers) {
       else if (was != null && v !== was) corrections.push(`${m.name}, week ${i + 1}: ${was} → ${v}`);
     });
   }
-  const unchanged = !added.length && !removed.length && !filled.size && !corrections.length;
-  return { added, removed, filledWeeks: [...filled].sort((a, b) => a - b), corrections, unchanged };
+  const bowls = newMembers.filter(m => m.bowls != null && oldBy.get(m.name.toLowerCase())?.bowls !== m.bowls).length;
+  const unchanged = !added.length && !removed.length && !filled.size && !corrections.length && !bowls;
+  return { added, removed, filledWeeks: [...filled].sort((a, b) => a - b), corrections, unchanged, bowls };
 }

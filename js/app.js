@@ -1,7 +1,7 @@
 import { FAMILY, BOT, CURRENT_WEEK, MOTTO, MOTTO_EN, REACTIONS, HISTORY_SEASONS, VAPID_PUBLIC } from './config.js';
 import { DEFAULT_PREFS, LABELS, mergePrefs } from './notify.js';
 import * as db from './data.js';
-import { checkFile, parsePickRows, diffPicks, parseTotalsRows, diffTotals } from './upload.js';
+import { checkFile, parsePickRows, diffPicks, parseTotalsRows, diffTotals, cleanName } from './upload.js';
 import { parseOdds, sheetInfo, oddsProblems, weekDates, matchEspn } from './odds.js';
 import { docText } from './doc.js';
 import { HELP } from './help.js';
@@ -12,10 +12,12 @@ import { samePerson } from './names.js';
 import { fetchLive, gameState, gradeEntry, indexGames, sideName, sideSpread, fmtHalf } from './live.js';
 import { buildModel } from './model.js';
 import { simulateWeek, describeWhatIf, fieldModel } from './sim.js';
+import { parseBowlSheet, matchBowls, mergeBowlSheet, parseBowlRows, diffBowlEntry, bowlWeek, teamSide, bowlSide, bowlGameState, gradeBowl, bowlTotal,
+  simulateBowls, bowlRanks, nextDeadline, nextLock, bowlsActive, started as bowlStarted } from './bowls.js';
 import { $, $$, esc, pct, fmt1, fam, famByPool, avatar, etTime, etDay, ago, until, ranks, mean, median, quantile,
   openModal, closeModal, modalHead, lineChart, stripPlot, histogram } from './ui.js';
 
-const S = { user: null, league: null, week: null, live: new Map(), msgs: [], reacts: [], tab: 'gameday',
+const S = { user: null, league: null, week: null, live: new Map(), bowls: null, bowlLive: new Map(), bowlResearch: {}, bowlFilter: 'upnext', msgs: [], reacts: [], tab: 'gameday',
   slateFilter: 'family', famOnly: true, search: '', standSort: (() => { try { return localStorage.getItem('sp.standSort') || 'season'; } catch { return 'season'; } })(), lastLive: null, timer: null };
 
 // ============================================================ boot
@@ -200,12 +202,13 @@ if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('mess
 function openFromNotification(raw) {
   let u; try { u = new URL(raw, location.href); } catch { return; }
   if (!S.started) { location.href = u.href; return; }   // not signed in yet: a normal load handles it
-  const tab = u.hash.slice(1), game = u.searchParams.get('game');
+  const tab = u.hash.slice(1), game = u.searchParams.get('game'), bowl = u.searchParams.get('bowl');
   S.navLock = Date.now() + 1500;   // closing a card fires a late "hash changed" echo; don't let it switch tabs back
   const run = () => {
     if (game) { if (S.tab !== 'gameday') go('gameday'); openGame(+game); }
+    else if (bowl && S.bowls) { if (S.tab !== 'bowls' && bowlOn()) go('bowls'); openBowl(+bowl); }
     else if (u.searchParams.has('notify')) openNotifications();
-    else if (tab && ['gameday', 'standings', 'h2h', 'lab', 'talk', 'history', 'admin', 'help'].includes(tab)) go(tab);
+    else if (tab && ['gameday', 'bowls', 'standings', 'h2h', 'lab', 'talk', 'history', 'admin', 'help'].includes(tab)) go(tab);
   };
   // An open card is closed first; its "back" step settles asynchronously, so switch after it.
   if ($('.modal')) {
@@ -215,7 +218,7 @@ function openFromNotification(raw) {
   } else run();
 }
 // Tapping a chat notification opens #talk; switch tabs when only the hash changes.
-window.addEventListener('hashchange', () => { if (Date.now() < (S.navLock || 0)) return; const h = location.hash.slice(1); if (S.started && h && h !== S.tab && ['gameday', 'standings', 'h2h', 'lab', 'talk', 'history', 'admin', 'help'].includes(h)) { go(h); } });
+window.addEventListener('hashchange', () => { if (Date.now() < (S.navLock || 0)) return; const h = location.hash.slice(1); if (S.started && h && h !== S.tab && ['gameday', 'bowls', 'standings', 'h2h', 'lab', 'talk', 'history', 'admin', 'help'].includes(h)) { go(h); } });
 
 // ---------- light usage tracking ----------
 // Who had the dashboard open, when, on what kind of device, and which tabs (counts only). Stamped on
@@ -272,6 +275,7 @@ async function start() {
   window.matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', () => { drawThemeBtn(); if (!document.documentElement.dataset.theme) render(); });
   watchVersion();
   if (S.user.admin) $('#adminTab').classList.remove('hidden');
+  showBowlsTab();
   $$('#tabs button').forEach(b => b.onclick = () => go(b.dataset.tab));
   // Show ‹ › on the tab bar whenever more tabs are hidden off that side.
   const nav = $('#tabs'), wrap = $('#tabsWrap');
@@ -296,13 +300,14 @@ async function start() {
     const settings = await db.loadDataset('settings').catch(() => null);
     S.settings = settings || { currentWeek: CURRENT_WEEK };
     const wk = settings?.currentWeek ?? CURRENT_WEEK;
-    [S.league, S.week] = await Promise.all([db.loadDataset('league'), db.loadDataset(`week${wk}`)]);
+    [S.league, S.week, S.bowls] = await Promise.all([db.loadDataset('league'), db.loadDataset(`week${wk}`), db.loadDataset('bowls').catch(() => null)]);
   } catch (err) { $('#main').innerHTML = `<div class="empty">Couldn't load pool data: ${esc(err.message)}</div>`; return; }
   if (!S.week) { $('#main').innerHTML = `<div class="empty">No data for this week yet.</div>`; return; }
+  showBowlsTab();
   await Promise.all([refreshLive(), refreshSocial()]);
   db.subscribe(() => syncChat(),
     ({ on }) => { if (on) botWait('typing'); else if (S.botWait?.phase === 'typing') botWait(null); });
-  const hash = location.hash.slice(1); if (['gameday', 'standings', 'h2h', 'lab', 'talk', 'history', 'admin', 'help'].includes(hash)) S.tab = hash;
+  const hash = location.hash.slice(1); if (['gameday', 'bowls', 'standings', 'h2h', 'lab', 'talk', 'history', 'admin', 'help'].includes(hash) && (hash !== 'bowls' || bowlsActive(S.bowls))) S.tab = hash;
   // Deep links: ?season=2024|all opens History on that season, ?profile=<name> opens a scouting report.
   const q = new URLSearchParams(location.search);
   if (q.get('season')) { S.histYr = q.get('season'); if (!hash) S.tab = 'history'; }
@@ -310,11 +315,12 @@ async function start() {
   // These links are one-time instructions (often from a notification tap): read now, take them
   // out of the address so pull-to-refresh reloads the page you're on, not the card the link opened.
   // (Done before any card opens, so closing the card can't step back to the old address.)
-  const once = ['game', 'notify', 'h2h', 'profile', 'season'].filter(k => q.has(k));
+  const once = ['game', 'bowl', 'notify', 'h2h', 'profile', 'season'].filter(k => q.has(k));
   if (once.length) { const u = new URL(location.href); once.forEach(k => u.searchParams.delete(k)); history.replaceState(history.state, '', u.pathname + u.search + (location.hash || '#' + S.tab)); }
   if (q.get('profile')) openProfile(q.get('profile'));
   // ?game=<pool number> opens a game card; ?h2h=debbie,jamie opens a rivalry card.
   if (q.get('game')) openGame(+q.get('game'));
+  if (q.get('bowl') && S.bowls) openBowl(+q.get('bowl'));
   if (q.has('notify')) openNotifications();   // link from the "turn on notifications" email
   if (q.get('h2h')) { const [ha, hb] = q.get('h2h').split(','); if (fam(ha) && fam(hb)) openH2H(ha, hb); }
   document.addEventListener('visibilitychange', () => { if (!document.hidden) { syncChat(); syncData(); refreshLive().then(() => { if (LIVE_TABS.has(S.tab) && !$('.modal')) render(); }); } });
@@ -398,13 +404,14 @@ async function applyDemoLive() {
   }
 }
 async function refreshLive() {
-  S.live = await fetchLive(S.week); S.lastLive = new Date();
+  const [live] = await Promise.all([fetchLive(S.week), refreshBowlLive().catch(err => console.warn('bowl scores', err))]);
+  S.live = live; S.lastLive = new Date();
   if (db.DEMO) await applyDemoLive();
   // Local preview only: ?voidgame=<pool no> pretends that game was postponed, to check how it shows.
   if (db.LOCAL) { const v = +new URLSearchParams(location.search).get('voidgame'); const vg = v && S.week.games.find(x => x.fav_no === v || x.dog_no === v);
     if (vg?.espn) S.live.set(vg.espn.id, { ...(S.live.get(vg.espn.id) || { teams: {} }), state: 'post', completed: false, voided: true, detail: 'Postponed' }); }
   recompute();
-  const n = [...S.live.values()].filter(s => s.state === 'in').length;
+  const n = new Set([...S.live, ...S.bowlLive].filter(([, s]) => s.state === 'in').map(([id]) => id)).size;
   $('#liveDot').classList.toggle('on', n > 0);
   $('#liveTxt').textContent = n ? `${n} live` : `updated ${S.lastLive.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}`;
 }
@@ -413,7 +420,7 @@ async function refreshLive() {
 // refresh to see newly uploaded picks. A new current week reloads the page.
 let dataStamps = null;
 async function syncData() {
-  const wkKey = `week${S.week.week}`, keys = ['settings', 'league', wkKey];
+  const wkKey = `week${S.week.week}`, keys = ['settings', 'league', wkKey, 'bowls'];
   let st; try { st = await db.datasetStamps(keys); } catch { return; }
   if (!st) return;
   if (!dataStamps) { dataStamps = st; return; }
@@ -427,6 +434,7 @@ async function syncData() {
     }
     if (changed.includes('league')) { const l = await db.loadDataset('league'); if (l) S.league = l; }
     if (changed.includes(wkKey)) { const w = await db.loadDataset(wkKey); if (w) S.week = w; }
+    if (changed.includes('bowls')) { const b = await db.loadDataset('bowls'); if (b) { S.bowls = b; bowlFullAt = 0; await refreshBowlLive().catch(() => {}); showBowlsTab(); } }
   } catch { return; }
   if (S.hist) S.ctx = buildContext({ archives: S.hist, league: S.league });   // scouting "neighborhood" uses this season's standings
   recompute();
@@ -452,11 +460,12 @@ async function syncChat() {
 }
 // Tabs that show live scores and odds redraw on each refresh; the rest (Help, History, Smack Talk,
 // Upload) keep what the reader has open.
-const LIVE_TABS = new Set(['gameday', 'standings', 'h2h', 'lab']);
+const LIVE_TABS = new Set(['gameday', 'bowls', 'standings', 'h2h', 'lab']);
 function schedule() {
   clearTimeout(S.timer);
   const anyLive = [...S.live.values()].some(s => s.state === 'in');
-  const soon = S.week.games.some(g => g.espn && Math.abs(new Date(g.espn.kickoff) - Date.now()) < 20 * 60e3);
+  const soon = [...S.week.games, ...(bowlsActive(S.bowls) ? S.bowls.games : [])].some(g => g.espn && Math.abs(new Date(g.espn.kickoff) - Date.now()) < 20 * 60e3)
+    || [...S.bowlLive.values()].some(s => s.state === 'in');
   S.timer = setTimeout(async () => { await refreshLive(); if ($('.modal')) refreshOpenModal(); else if (LIVE_TABS.has(S.tab)) render(); schedule(); }, anyLive || soon ? 45e3 : 5 * 60e3);
 }
 let modalRefresher = null;
@@ -497,7 +506,9 @@ function leagueTable() {
     // Official week score: nothing left. No picks loaded: unknown (null).
     const left = gr ? gr.rows.filter(x => ['pending', 'winning', 'losing'].includes(x.status)).length : cur != null ? 0 : null;
     const inPlay = gr ? gr.maxPossible - gr.banked : cur != null ? 0 : null;
-    return { name: m.name, f, weeks: official, cur: cur ?? liveCur, curLive: cur == null && liveCur != null, total, withCur: total + (cur == null ? (liveCur || 0) : 0), left, inPlay };
+    const bowls = S.bowls || m.bowls != null ? bowlPointsFor(m.name) : null;   // bowl pool points (official, or graded from picks)
+    return { name: m.name, f, weeks: official, cur: cur ?? liveCur, curLive: cur == null && liveCur != null, total, withCur: total + (cur == null ? (liveCur || 0) : 0), left, inPlay,
+      bowls, season: total + (bowls?.pts || 0) };
   });
   const rk = ranks(rows.map(r => r.total)); rows.forEach((r, i) => r.rank = rk[i]);
   const wr = []; for (let w = 0; w < weeks; w++) { const rr = ranks(rows.map(r => r.weeks[w])); rows.forEach((r, i) => (r.wrank ??= [])[w] = rr[i]); wr.push(rr); }
@@ -552,7 +563,7 @@ function render() {
   const activeTab = $('#tabs button.on');
   if (activeTab) { const nav = $('#tabs'); nav.scrollTo({ left: activeTab.offsetLeft - (nav.clientWidth - activeTab.offsetWidth) / 2, behavior: 'smooth' }); }
   setTimeout(() => S.tabEdges?.(), 400);
-  const views = { gameday: viewGameDay, standings: viewStandings, h2h: viewH2H, lab: viewLab, talk: viewTalk, history: viewHistory, admin: viewAdmin, help: viewHelp };
+  const views = { gameday: viewGameDay, bowls: viewBowls, standings: viewStandings, h2h: viewH2H, lab: viewLab, talk: viewTalk, history: viewHistory, admin: viewAdmin, help: viewHelp };
   (views[S.tab] || viewGameDay)();
   updateUnread();
 }
@@ -572,7 +583,7 @@ function viewGameDay() {
         <div class="pips">${pips}</div>${grade.partial ? `<div class="muted" style="font-size:12px;margin-top:4px">Partial card: ${10 - grade.missingConf.length} of 10 picks in</div>` : ''}` : `<div class="none">Picks not in yet</div>`}
       <div class="rankline">${season}</div></div>`;
   }).join('');
-  $('#main').innerHTML = `${title(`Week ${S.week.week} family scoreboard`, 'Tap anyone for their card')}
+  $('#main').innerHTML = `${bowlStrip()}${title(`Week ${S.week.week} family scoreboard`, 'Tap anyone for their card')}
     <div class="grid fam">${cards}</div>
     ${title('Lead Watch', `${esc(MOTTO_EN)}. Live games where a family pick is on the line`)}
     <div class="leadwatch" id="lw">${leadWatch()}</div>
@@ -582,6 +593,7 @@ function viewGameDay() {
     <div id="slate">${slate()}</div>`;
   $$('[data-member]').forEach(el => { el.onclick = () => openMember(el.dataset.member); el.onkeydown = e => e.key === 'Enter' && el.click(); });
   $$('#slateFilters button').forEach(b => b.onclick = () => { S.slateFilter = b.dataset.f; viewGameDay(); });
+  $('#bowlStrip')?.addEventListener('click', () => go('bowls'));
   bindGames();
 }
 function bindGames() { $$('[data-game]').forEach(el => { el.onclick = () => openGame(+el.dataset.game); el.onkeydown = e => e.key === 'Enter' && el.click(); }); }
@@ -686,7 +698,7 @@ function aroundTheLeague() {
       <div class="panel insight"><h3>🏠 The family</h3>${famRows}<p class="note">Arrows: season-rank change from last week. "wk": week ${L.week} score and rank that week.</p></div>
     </div>`;
 }
-const STAND_SORTS = { season: 'Season', week: 'This week (W#)', left: 'Games left', withweek: 'Season + this week' };
+const STAND_SORTS = { season: 'Season', week: 'This week (W#)', left: 'Games left', withweek: 'Season + this week', withbowls: 'Weeks + bowls' };
 function viewStandings() {
   const T = leagueTable(); const sh = shadowRow(); const cw = S.week.week;
   const wkCols = Array.from({ length: T.weeks }, (_, i) => `W${i + 1}`);
@@ -694,24 +706,29 @@ function viewStandings() {
   const rows = T.rows.filter(r => (!S.famOnly || r.f) && (!q || r.name.toLowerCase().includes(q)));
   // Sort: season rank (default), this week's points, games left this week, or season total + this week.
   // The # column stays the season rank. Entries with nothing known for the week sort last.
-  const sort = STAND_SORTS[S.standSort] ? S.standSort : 'season';
+  const showBowls = bowlOn() || T.rows.some(r => r.bowls?.official);
+  const sort = STAND_SORTS[S.standSort] && (S.standSort !== 'withbowls' || showBowls) ? S.standSort : 'season';
   const unknownLast = (a, b) => (a == null) - (b == null);
   const by = {
     week: (a, b) => unknownLast(a.cur, b.cur) || (b.cur ?? 0) - (a.cur ?? 0),
     left: (a, b) => unknownLast(a.left, b.left) || (b.left ?? 0) - (a.left ?? 0) || (b.inPlay ?? 0) - (a.inPlay ?? 0),
     withweek: (a, b) => b.withCur - a.withCur,
+    withbowls: (a, b) => b.season - a.season,
   }[sort];
   if (by) rows.sort((a, b) => by(a, b) || a.rank - b.rank || a.name.localeCompare(b.name));
   const showLeft = T.rows.some(r => r.left > 0);
   const withMode = sort === 'withweek', leadWith = Math.max(0, ...T.rows.map(r => r.withCur));
+  const bowlMode = sort === 'withbowls', leadSeason = Math.max(0, ...T.rows.map(r => r.season));
+  const bowlCell = r => r.bowls ? `${r.bowls.pts}${r.bowls.official ? '' : '<span class="muted">*</span>'}` : '<span class="muted">–</span>';
   const tr = r => `<tr class="row ${r.f ? 'fam' : ''}" style="--c:${r.f?.color || 'transparent'}" data-name="${esc(r.name)}">
     <td class="num">${r.rankLabel.replace("#", "")}</td><td class="l nm-cell">${r.f ? avatar(r.f) + ' ' : ''}${esc(r.name)}</td>
     ${r.weeks.map((v, i) => `<td class="num wk" title="Week rank ${r.wrank?.[i] ?? '–'}">${v ?? '–'}</td>`).join('')}
     <td class="num">${r.cur == null ? '<span class="muted">–</span>' : `${r.cur}${r.curLive ? '<span class="muted">*</span>' : ''}`}</td>
     ${showLeft ? `<td class="num left-cell">${r.left == null ? '<span class="muted">–</span>' : r.left ? `${r.left} <span class="muted">· ${r.inPlay}</span>` : '<span class="muted">0</span>'}</td>` : ''}
-    <td class="num"><b>${withMode ? r.withCur : r.total}</b></td><td class="num muted">${withMode ? (r.withCur === leadWith ? '—' : '−' + (leadWith - r.withCur)) : r.rank === 1 ? '—' : '−' + (T.leader - r.total)}</td><td class="num pc">${pctile(r.rank, T.n)}</td></tr>`;
+    <td class="num">${withMode ? `<b>${r.withCur}</b>` : bowlMode ? r.total : `<b>${r.total}</b>`}</td>${showBowls ? `<td class="num">${bowlCell(r)}</td><td class="num">${bowlMode ? `<b>${r.season}</b>` : r.season}</td>` : ''}
+    <td class="num muted">${bowlMode ? (r.season === leadSeason ? '—' : '−' + (leadSeason - r.season)) : withMode ? (r.withCur === leadWith ? '—' : '−' + (leadWith - r.withCur)) : r.rank === 1 ? '—' : '−' + (T.leader - r.total)}</td><td class="num pc">${pctile(r.rank, T.n)}</td></tr>`;
   const ghost = `<tr class="ghost row" style="--c:${sh.f.color}" data-member="tarun"><td>—</td><td class="l nm-cell">${avatar(sh.f)} Shadow card <span class="shadow-tag">unofficial</span></td>
-    ${sh.weeks.map(v => `<td class="num wk">${v ?? '–'}</td>`).join('')}<td class="num">${sh.cur ?? '–'}<span class="muted">*</span></td>${showLeft ? '<td></td>' : ''}<td class="num">${withMode ? sh.total + (sh.cur || 0) : sh.total}</td><td class="muted">since W${sh.since}</td><td class="pc"></td></tr>`;
+    ${sh.weeks.map(v => `<td class="num wk">${v ?? '–'}</td>`).join('')}<td class="num">${sh.cur ?? '–'}<span class="muted">*</span></td>${showLeft ? '<td></td>' : ''}<td class="num">${withMode ? sh.total + (sh.cur || 0) : sh.total}</td>${showBowls ? '<td></td><td></td>' : ''}<td class="muted">since W${sh.since}</td><td class="pc"></td></tr>`;
 
   const fams = T.rows.filter(r => r.f);
   const cols = Array.from({ length: T.weeks }, (_, w) => T.rows.map(r => r.weeks[w]));
@@ -722,11 +739,11 @@ function viewStandings() {
   $('#main').innerHTML = `${title('League standings', `${T.n} entries · through week ${T.weeks}${S.week.picks ? ` · W${cw} column is live for the picks we have*` : ''}`)}
     <div class="filters"><button class="chip ${S.famOnly ? 'on' : ''}" id="fOnly">Family only</button><button class="chip ${!S.famOnly ? 'on' : ''}" id="fAll">Whole league</button>
       <input class="search" id="srch" placeholder="Search a name…" value="${esc(S.search)}"></div>
-    <div class="filters sort-row"><span class="muted sort-lbl">Sort by</span>${Object.entries(STAND_SORTS).map(([k, v]) => `<button class="chip ${sort === k ? 'on' : ''}" data-sort="${k}">${v.replace('W#', 'W' + cw)}</button>`).join('')}</div>
-    ${sort !== 'season' ? `<div class="note" style="margin:-4px 0 8px">Sorted by ${{ week: `week ${cw} points so far`, left: `games still to play in week ${cw} (then the points riding on them)`, withweek: `season total plus week ${cw} so far` }[sort]}. # is still the season rank.</div>` : ''}
-    <div class="panel tbl-wrap"><table><thead><tr><th>#</th><th class="l">Name</th>${wkCols.map(c => `<th class="wk">${c}</th>`).join('')}<th class="sortable" data-sort="week" title="Sort by this week">W${cw}</th>${showLeft ? '<th class="sortable" data-sort="left" title="Games left · points still in play">Left</th>' : ''}<th class="sortable" data-sort="season" title="Sort by season rank">${withMode ? `Total+W${cw}` : 'Total'}</th><th>Back</th><th class="pc">Pctl</th></tr></thead>
+    <div class="filters sort-row"><span class="muted sort-lbl">Sort by</span>${Object.entries(STAND_SORTS).filter(([k]) => k !== 'withbowls' || showBowls).map(([k, v]) => `<button class="chip ${sort === k ? 'on' : ''}" data-sort="${k}">${v.replace('W#', 'W' + cw)}</button>`).join('')}</div>
+    ${sort !== 'season' ? `<div class="note" style="margin:-4px 0 8px">Sorted by ${{ week: `week ${cw} points so far`, left: `games still to play in week ${cw} (then the points riding on them)`, withweek: `season total plus week ${cw} so far`, withbowls: `weekly total plus bowl pool points: the league's season (Guru Season) total. Entries with no bowl picks loaded count 0 bowl points for now` }[sort]}. # is still the weekly-points rank.</div>` : ''}
+    <div class="panel tbl-wrap"><table><thead><tr><th>#</th><th class="l">Name</th>${wkCols.map(c => `<th class="wk">${c}</th>`).join('')}<th class="sortable" data-sort="week" title="Sort by this week">W${cw}</th>${showLeft ? '<th class="sortable" data-sort="left" title="Games left · points still in play">Left</th>' : ''}<th class="sortable" data-sort="season" title="Sort by season rank">${withMode ? `Total+W${cw}` : showBowls ? 'Weeks' : 'Total'}</th>${showBowls ? '<th class="sortable" data-sort="withbowls" title="Bowl pool points">Bowls</th><th class="sortable" data-sort="withbowls" title="Weeks + bowls (Guru Season)">Season</th>' : ''}<th>Back</th><th class="pc">Pctl</th></tr></thead>
       <tbody>${rows.map(tr).join('')}${S.famOnly || !q ? ghost : ''}</tbody></table></div>
-    <div class="note">*Live week-${cw} points from ESPN, for entries whose picks are loaded. Official weekly scores replace them once the commissioner posts totals.</div>
+    <div class="note">*Live week-${cw} points from ESPN, for entries whose picks are loaded. Official weekly scores replace them once the commissioner posts totals.${showBowls ? ' Bowls*: graded here from the bowl picks loaded so far (– = none loaded); the commissioner\'s bowl totals replace them. Season = weeks + bowls, the league\'s Guru Season total.' : ''}</div>
     ${aroundTheLeague()}
     ${title('How the family stacks up')}
     <div class="grid two">
@@ -951,12 +968,14 @@ function viewLab() {
     ${raceSection()}
     ${leagueSection()}
     ${title('Storylines')}<div class="grid two">${insights(E)}</div>
+    ${labBowls()}
     ${title('Pick styles', 'This week against each person\'s usual. Style is the one thing that carries over from season to season here')}<div class="grid two">${E.map(styleCard).join('') || '<div class="panel empty">No picks loaded yet.</div>'}</div>
     ${title('Consensus board', 'Every game with at least one family pick')}
     <div class="panel tbl-wrap">${consensusTable()}</div>
     ${S.week.shadow ? `${title('The shadow card', esc(S.week.shadow.label || 'Tarun’s shadow card') + '. Unofficial')}<div class="panel" style="padding:8px 14px">${shadowList()}</div>` : ''}`;
   $$('[data-member]').forEach(el => el.onclick = () => openMember(el.dataset.member));
   $$('[data-game]').forEach(el => el.onclick = () => openGame(+el.dataset.game));
+  bindBowls();
 }
 function insights(E) {
   const all = E.filter(e => !e.f.shadow).flatMap(e => e.grade.rows.filter(r => r.g).map(r => ({ ...r, e })));
@@ -1035,6 +1054,447 @@ function shadowList() {
     const row = gradeEntry(sh, S.week, S.live).rows.find(r => r.conf === +c);
     return `<div class="pickrow clickable" data-game="${g.fav_no}"><span class="cf ${row?.status}">${c}</span><div class="grow"><b>${esc(sideName(g, side))} ${sideSpread(g, side)}</b> <span class="muted">v ${esc(sideName(g, side === 'fav' ? 'dog' : 'fav'))}</span>
       <small>${esc(n.rationale || '')}</small></div><div class="rt">${n.p_low ? `${pct(n.p_low)}–${pct(n.p_high)}` : n.p ? pct(n.p) : ''}<br><span class="muted">${n.risk ? `${esc(n.risk)} risk` : n.p ? 'when picked' : ''}</span></div></div>`; }).join('');
+}
+
+// ============================================================ BOWL POOL
+// A separate contest from mid-December to the title game (js/bowls.js has the rules and the grading).
+// Its own tab while it runs, plus a strip on Game Day, Bowls/Season columns in Standings, a Pick Lab
+// section, and a cross-reference on any game that's in both pools.
+const BOWL_FAM = () => FAMILY.filter(f => !f.shadow && f.pool);
+const bowlOn = () => bowlsActive(S.bowls);
+function showBowlsTab() { $('#bowlsTab')?.classList.toggle('hidden', !bowlOn()); S.tabEdges?.(); }
+const bowlEntryOf = f => (f?.pool ? S.bowls?.picks?.[f.pool] : null) || null;
+const bowlGrade = e => gradeBowl(e, S.bowls, S.bowlLive, S.bowlResearch);
+const bowlState = g => bowlGameState(g, S.bowls, S.bowlLive, S.bowlResearch);
+const etFull = iso => new Date(iso).toLocaleString('en-US', { timeZone: 'America/New_York', weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }).replace(':00', '');
+const etShort = iso => new Date(iso).toLocaleDateString('en-US', { timeZone: 'America/New_York', month: 'short', day: 'numeric' });
+const ptsBadge = g => `<b class="pts">${g.points} PT${g.points === 1 ? '' : 'S'}</b>`;
+const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
+
+// Scores: every bowl once (and again every 30 minutes, for the market lines), then only the games that are
+// on or about to start. Finished games are kept.
+let bowlFullAt = 0, bowlOddsCache = null;
+async function refreshBowlLive() {
+  if (!bowlOn()) return;
+  const now = Date.now(), full = now - bowlFullAt > 30 * 60e3;
+  const games = S.bowls.games.filter(g => g.lined && g.espn && (full || (S.bowlLive.get(g.espn.id)?.state !== 'post' && Date.parse(g.espn.kickoff) - now < 20 * 60e3)));
+  if (games.length) { const got = await fetchLive({ games }); for (const [k, v] of got) S.bowlLive.set(k, v); }
+  if (full) bowlFullAt = now;
+  S.bowlResearch = buildModel(bowlWeek(S.bowls), S.bowlLive); bowlOddsCache = null;
+}
+// Win and top-10 odds for the bowl pool (1,000 simulated finishes). Only once more than the family is in.
+function bowlOdds() {
+  const n = Object.keys(S.bowls?.picks || {}).length;
+  if (n < 2) return null;
+  return bowlOddsCache ??= simulateBowls(S.bowls, S.bowlLive, S.bowlResearch);
+}
+function bowlRankInfo() { const R = bowlRanks(S.bowls, S.bowlLive, S.bowlResearch); return { R, n: R.length, of: name => R.find(r => r.name === name) }; }
+// Bowl points for a league member: the commissioner's (totals workbook) first, else graded from their picks.
+function bowlPointsFor(name) {
+  const off = S.league?.members?.find(m => m.name === name)?.bowls;
+  if (off != null) return { pts: off, official: true };
+  const e = S.bowls?.picks?.[name]; return e ? { pts: bowlGrade(e).banked, official: false } : null;
+}
+// Family picks on one bowl game: { fav: [{ f, gr row }], dog: [...] }.
+function bowlFamOn(g) {
+  const out = { fav: [], dog: [] };
+  for (const f of BOWL_FAM()) { const e = bowlEntryOf(f), t = e?.picks?.[g.no], side = t ? teamSide(g, t) : null; if (side) out[side].push({ f, status: bowlGrade(e).rows.find(r => r.g.no === g.no)?.status }); }
+  return out;
+}
+function leagueBowlSplit(g) {
+  const fams = new Set(BOWL_FAM().map(f => f.pool)); let fav = 0, dog = 0;
+  for (const [n, e] of Object.entries(S.bowls?.picks || {})) { if (fams.has(n)) continue; const s = teamSide(g, e.picks?.[g.no]); if (s === 'fav') fav++; else if (s === 'dog') dog++; }
+  return { fav, dog, n: fav + dog };
+}
+const bowlChip = ({ f, status }) => `<span class="pk ${status === 'won' ? 'won' : status === 'lost' ? 'lost' : ''}" title="${esc(f.short)}">${avatar(f)}</span>`;
+const sameGameBowl = g => g?.espn?.id ? S.bowls?.games.find(b => b.espn?.id === g.espn.id) : null;
+const sameGameWeek = b => b?.espn?.id ? S.week?.games.find(g => g.espn?.id === b.espn.id) : null;
+
+function viewBowls() {
+  if (!bowlOn()) return go('gameday');
+  if (!S.hist) ensureHistory().then(() => { if (S.tab === 'bowls' && !$('.modal')) render(); }).catch(() => {});
+  const B = S.bowls, total = bowlTotal(B), now = Date.now();
+  const first = B.games.map(g => g.kickoff).filter(Boolean).sort()[0], last = B.games.map(g => g.kickoff).filter(Boolean).sort().at(-1);
+  const decided = B.games.filter(g => bowlState(g).state === 'post').reduce((s, g) => s + g.points, 0);
+  const tbG = B.games.find(g => g.no === B.tiebreakerGame);
+  const odds = bowlOdds(), RI = bowlRankInfo();
+  const nEntries = RI.n, leagueIn = nEntries > BOWL_FAM().filter(f => bowlEntryOf(f)).length;
+
+  // ---- picks due
+  const stageState = s => Date.parse(s.due) < now ? 'done' : s === nextDeadline(B, now) ? 'open' : 'wait';
+  const stages = (B.stages || []).map((s, i) => `<div class="stage ${stageState(s)}"><i>${stageState(s) === 'done' ? '✓' : i + 1}</i><div><b>${s.from === s.to ? `Game #${s.from}` : `Games ${s.from}–${s.to}`}${s.tiebreaker ? ' + tiebreaker' : ''}</b><br>
+    <span class="muted">${stageState(s) === 'done' ? 'Deadline passed' : `Due ${etFull(s.due)} ET${s.linesBy && Date.parse(s.linesBy) > now - 864e5 ? ` · lines out by ${etShort(s.linesBy + 'T17:00Z')}` : ''}`}</span></div></div>`).join('');
+  const famStatus = BOWL_FAM().map(f => {
+    const e = bowlEntryOf(f), gr = bowlGrade(e), lined = B.games.filter(g => g.lined), nLined = lined.filter(g => e?.picks?.[g.no]).length, lock = nextLock(e, B, S.bowlLive, now);
+    const tb = e?.tiebreaker != null ? ` · TB ${e.tiebreaker}` : '';
+    const txt = !e ? `<b class="bad">Not in</b>${gr.missed ? ` · already lost ${gr.missed} pts (#${gr.rows.filter(r => r.status === 'missed').map(r => r.g.no).join(', #')})` : lock ? ` · first game locks ${etFull(lock.kickoff)}` : ''}`
+      : nLined === lined.length ? `<b class="ok">${nLined} of ${lined.length} ✓</b>${tb}${gr.missed ? ` · lost ${gr.missed} pts unpicked` : ''}`
+      : `<b class="warn">${nLined} of ${lined.length}</b>${tb}${lock ? ` · next lock: #${lock.no} ${etFull(lock.kickoff)}` : ''}${gr.missed ? ` · lost ${gr.missed} pts unpicked` : ''}`;
+    return `<div class="dl-fam clickable" data-bmember="${f.key}">${avatar(f)}<span>${esc(f.short)}</span><span class="muted">${txt}</span></div>`; }).join('');
+  const lockNote = `A pick has to be in before that game's scheduled kickoff, or the game counts as a loss.`;
+
+  // ---- family cards
+  const cards = BOWL_FAM().map(f => {
+    const e = bowlEntryOf(f);
+    if (!e) { const gr = bowlGrade(null);
+      return `<div class="panel fcard" style="--c:${f.color}"><div class="who">${avatar(f)}<div>${esc(f.short)}<br><small>${esc(f.pool)}</small></div></div><div class="none">Bowl picks not in yet</div>
+        ${gr.missed ? `<div class="rankline bad">Already lost ${gr.missed} pts to games played without a pick.</div>` : ''}</div>`; }
+    const gr = bowlGrade(e), r = RI.of(f.pool), o = odds?.[f.pool];
+    const strip = gr.rows.map(x => `<i class="${x.status}" style="flex:${x.g.points}"></i>`).join('');
+    return `<div class="panel fcard clickable" tabindex="0" style="--c:${f.color}" data-bmember="${f.key}"><div class="who">${avatar(f)}<div>${esc(f.short)}<br><small>${gr.w}–${gr.l} against the spread</small></div></div>
+      <div class="big">${gr.banked}<span> pts banked</span></div>
+      <div class="meta">${gr.liveNow ? `<span>Live +${gr.liveNow}</span>` : ''}<span>Lost ${gr.lost + gr.missed}</span><span>Max ${gr.maxPossible.toLocaleString()}</span><span>Exp ${Math.round(gr.expected)}</span></div>
+      ${leagueIn && r ? `<div class="meta race"><span>🏟️ Bowl pool #${r.rank} of ${nEntries}${o ? ` · win <b>${pct(o.pWin)}</b> · top-10 ${pct(o.pTop10)}` : ''}</span></div>` : o && !leagueIn ? `<div class="meta race"><span>🏆 Beat the family: <b>${pct(o.pWin)}</b></span></div>` : ''}
+      <div class="mini" aria-hidden="true">${strip}</div>
+      ${gr.openNeed ? `<div class="rankline warn">${plural(gr.openNeed, 'game')} still to pick${nextLock(e, B, S.bowlLive) ? `; next locks ${etFull(nextLock(e, B, S.bowlLive).kickoff)}` : ''}</div>` : ''}</div>`;
+  }).join('');
+
+  // ---- the ladder: every game, width = points
+  const cum = n => B.games.filter(g => g.no <= n).reduce((s, g) => s + g.points, 0);
+  const segs = []; for (const g of B.games) { const key = g.round && g.round !== 'First round' ? g.round : 'Bowls'; if (segs.at(-1)?.key !== key) segs.push({ key, pts: 0, from: g.no, to: g.no }); segs.at(-1).pts += g.points; segs.at(-1).to = g.no; }
+  const segLabel = s => s.key === 'Bowls' ? `#${s.from}–${s.to} · ${s.pts} pts` : `${s.key === 'Quarterfinal' ? 'QF' : s.key === 'Semifinal' ? 'SF' : s.key === 'Championship' ? 'Final' : s.key} · ${s.pts}`;
+  const ladRows = BOWL_FAM().map(f => { const e = bowlEntryOf(f), gr = bowlGrade(e);
+    return `<div class="lad-row"><div class="lad-who">${avatar(f, 'sm')}<span>${esc(f.short)}</span></div><div class="lad-cells">${gr.rows.map((x, i) => `<i class="${x.status} ${i && segs.some(s => s.from === x.g.no) ? 'gap' : ''}" style="flex:${x.g.points}" data-bowl="${x.g.no}" title="#${x.g.no} ${esc(x.g.bowl)} (${x.g.points} pts): ${x.side ? esc(bowlSide(x.g, x.side)) : 'no pick'}"></i>`).join('')}</div></div>`; }).join('');
+  const playoffPts = B.games.filter(g => g.round && g.round !== 'First round').reduce((s, g) => s + g.points, 0);
+  const ladder = `<div class="panel insight"><h3>🪜 The ladder</h3>
+    <p>Every bowl in order. <b>The wider the block, the more it's worth.</b> The first 20 games together are worth ${cum(20)} points; the ${B.games.filter(g => g.round && g.round !== 'First round').length} playoff games after the first round are worth ${playoffPts}.</p>
+    <div class="lad-axis">${segs.map(s => `<span style="flex:${s.pts}">${segLabel(s)}</span>`).join('')}</div>${ladRows}
+    <div class="legend"><span><i class="k won"></i>Covered</span><span><i class="k lost"></i>Lost</span><span><i class="k winning"></i>Live, covering</span><span><i class="k losing"></i>Live, not covering</span><span><i class="k pending"></i>To play</span><span><i class="k open"></i>Not picked yet</span><span><i class="k tbd"></i>Line to come</span><span><i class="k missed"></i>No pick in time</span></div>
+    <p class="note">${decided.toLocaleString()} of ${total.toLocaleString()} points decided so far (${Math.round(100 * decided / total)}%). Tap a block for that game.</p></div>`;
+
+  $('#main').innerHTML = `${title(`Bowl pool ${B.season}–${String(B.season + 1).slice(2)}`, `${B.games.length} games · ${first ? etShort(first) : ''} – ${last ? etShort(last) : ''} · ${total.toLocaleString()} points in all`)}
+    <details class="panel insight how" ${Object.keys(B.picks || {}).length ? '' : 'open'}><summary><h3 style="display:inline">🏈 How the bowl pool works</h3></summary>
+      <p>Pick a side in every bowl game against the commissioner's bowl spread. <b>Each game is worth its number in points</b>: game #1 is worth 1, game #${B.games.length} is worth ${B.games.length}. Nothing gets ranked. ${tbG ? `The tiebreaker is total points in #${tbG.no}, the ${esc(tbG.bowl)}${tbG.lined ? ` (${esc(tbG.fav)} v ${esc(tbG.dog)})` : ''}.` : ''}</p>
+      <p>${lockNote} Lines for the later playoff games come out as the playoff goes on. Bowl points are added to weekly points for the league's season (Guru Season) standings.</p></details>
+    ${B.stages?.length ? `<div class="panel insight" style="margin-top:12px"><h3>⏰ Picks due</h3><div class="stages">${stages}</div><div class="dl-grid">${famStatus}</div><p class="note">${lockNote}</p></div>` : ''}
+    ${title('Family bowl scoreboard', leagueIn ? `Ranks among the ${nEntries} bowl entries loaded · tap anyone for all ${B.games.length} picks` : `Tap anyone for all ${B.games.length} picks`)}
+    <div class="grid fam">${cards}</div>
+    <div style="height:12px"></div>${ladder}
+    ${title('Bowl Watch', 'Live and next bowls with family picks')}<div class="leadwatch">${bowlWatch()}</div>
+    ${title('The bowl slate', "Graded against the bowl sheet's spreads")}
+    <div class="filters" id="bowlFilters">${[['upnext', 'Up next'], ['live', 'Live'], ['final', 'Final'], ['splits', 'Family splits'], ['playoff', 'Playoff'], ['mine', 'Mine'], ['all', `All ${B.games.length}`]]
+      .map(([k, l]) => `<button class="chip ${S.bowlFilter === k ? 'on' : ''}" data-f="${k}">${l}</button>`).join('')}</div>
+    <div id="bowlSlate">${bowlSlate()}</div>
+    ${B.games.some(g => g.round) ? `<div style="height:12px"></div>${bowlBracket()}` : ''}
+    <div style="height:12px"></div>${bowlSeasonPanel()}`;
+  $$('#bowlFilters button').forEach(b => b.onclick = () => { S.bowlFilter = b.dataset.f; $$('#bowlFilters button').forEach(x => x.classList.toggle('on', x === b)); $('#bowlSlate').innerHTML = bowlSlate(); bindBowls(); });
+  bindBowls();
+}
+function bindBowls(root = document) {
+  $$('[data-bowl]', root).forEach(el => { el.onclick = ev => { ev.stopPropagation(); openBowl(+el.dataset.bowl); }; el.onkeydown = e => e.key === 'Enter' && el.click(); });
+  $$('[data-bmember]', root).forEach(el => { el.onclick = () => openBowlMember(el.dataset.bmember); el.onkeydown = e => e.key === 'Enter' && el.click(); });
+}
+function bowlWatch() {
+  const withFam = g => { const on = bowlFamOn(g); return on.fav.length + on.dog.length; };
+  const lw = S.bowls.games.filter(g => g.lined && ['in'].includes(bowlState(g).state));
+  const recent = S.bowls.games.filter(g => g.lined && bowlState(g).state === 'post' && Date.now() - Date.parse(g.kickoff) < 12 * 3600e3);
+  const next = S.bowls.games.filter(g => g.lined && bowlState(g).state === 'pre').sort((a, b) => Date.parse(a.kickoff) - Date.parse(b.kickoff));
+  const list = [...lw, ...recent.filter(withFam), ...next.filter(withFam).slice(0, Math.max(2, 4 - lw.length))];
+  if (!list.length) list.push(...next.slice(0, 3));
+  if (!list.length) return `<div class="panel empty" style="flex:1">No bowl games left to play.</div>`;
+  return list.map(g => {
+    const st = bowlState(g), on = bowlFamOn(g), played = st.state === 'in' || st.state === 'post';
+    const cush = played && st.margin != null ? st.margin - g.spread : null;
+    const head = st.state === 'post' ? `Final: ${esc(st.favCovers ? g.fav : g.dog)} covered${cush != null ? ` by ${fmtHalf(Math.abs(cush))}` : ''}` : st.state === 'in' && cush != null ? `${esc(cush > 0 ? g.fav : g.dog)} covering by ${fmtHalf(Math.abs(cush))}` : '';
+    const lines = [...on.fav.map(p => ({ ...p, s: 'fav' })), ...on.dog.map(p => ({ ...p, s: 'dog' }))].map(p => {
+      if (!played || (cush == null && st.state !== 'post')) return `<div class="verdict">${avatar(p.f)} ${esc(p.f.short)}: ${esc(bowlSide(g, p.s))}</div>`;
+      const c = cush != null ? (p.s === 'fav' ? cush : -cush) : (p.s === 'fav') === st.favCovers ? 1 : -1;
+      const [txt, cls] = st.state === 'post' ? [c > 0 ? `banked ${g.points}` : `lost ${g.points}`, c > 0 ? 'safe' : 'gone'] : c > 0 ? [c < 8 ? `up ${fmtHalf(c)}. Not safe` : `up ${fmtHalf(c)}`, c < 8 ? 'danger' : 'safe'] : [`needs ${fmtHalf(-c)}`, 'gone'];
+      return `<div class="verdict ${cls}">${avatar(p.f)} ${esc(p.f.short)} (${esc(p.s === 'fav' ? g.fav : g.dog)}): ${txt}</div>`; }).join('');
+    return `<div class="panel lw clickable" data-bowl="${g.no}"><div class="hd"><span>${ptsBadge(g)} ${esc(g.bowl)}</span><span>${st.state === 'pre' ? etTime(g.kickoff) : esc(st.detail || '')}</span></div>
+      <div class="sc"><span style="font-size:14px">${esc(g.fav)} −${fmtHalf(g.spread)}</span>${played && st.favScore != null ? `<span>${st.favScore}</span>` : ''}</div>
+      <div class="sc"><span style="font-size:14px">${esc(g.dog)} +${fmtHalf(g.spread)}</span>${played && st.dogScore != null ? `<span>${st.dogScore}</span>` : ''}</div>
+      ${head ? `<div class="muted" style="font-size:12px;margin-bottom:4px">${head}</div>` : ''}${lines || '<div class="muted" style="font-size:12px">No family picks on this one.</div>'}</div>`;
+  }).join('');
+}
+function bowlSlate() {
+  const f = S.bowlFilter, me = fam(S.user?.key);
+  const games = S.bowls.games.filter(g => {
+    const st = bowlState(g), on = bowlFamOn(g);
+    if (f === 'upnext') return !['post', 'void'].includes(st.state);
+    if (f === 'live') return st.state === 'in'; if (f === 'final') return st.state === 'post';
+    if (f === 'splits') return on.fav.length && on.dog.length; if (f === 'playoff') return !!g.round;
+    if (f === 'mine') return !!bowlEntryOf(me)?.picks?.[g.no]; return true;
+  }).sort((a, b) => (Date.parse(a.kickoff) || 0) - (Date.parse(b.kickoff) || 0) || a.no - b.no);
+  if (!games.length) return `<div class="panel empty">${f === 'mine' ? 'None of your bowl picks are loaded yet.' : 'Nothing here right now.'}</div>`;
+  let out = '', day = '';
+  for (const g of games) { const d = g.kickoff ? etDay(g.kickoff) : 'Date to come'; if (d !== day) { out += `<div class="day-hd">${esc(d.toUpperCase())}</div>`; day = d; } out += bowlRow(g); }
+  return out;
+}
+function bowlRow(g) {
+  const st = bowlState(g), on = bowlFamOn(g), played = st.state === 'in' || st.state === 'post';
+  const favCov = played && st.favCovers, dogCov = played && !st.favCovers;
+  const team = side => {
+    const nm = side === 'fav' ? g.fav : g.dog, logo = side === 'fav' ? g.espn?.favLogo : g.espn?.dogLogo, no = side === 'fav' ? g.fav_no : g.dog_no;
+    if (!g.lined) return `<div class="team"><span class="nm ${side === 'fav' && g.seed ? '' : 'muted'}">${esc(side === 'fav' && g.seed ? g.seed : 'TBD')}</span><span class="pn">#${no}</span></div>`;
+    return `<div class="team ${(side === 'fav' ? favCov : dogCov) ? 'cover' : ''}">${logo ? `<img src="${logo}" alt="" loading="lazy">` : ''}<span class="nm">${esc(nm)}</span><span class="sp">${side === 'fav' ? '−' : '+'}${fmtHalf(g.spread)}</span><span class="pn">#${no}</span></div>`;
+  };
+  const mk = S.bowlResearch?.[g.fav_no], mkTxt = mk && !mk.noMarket && Number.isFinite(mk.line) ? `Market now: ${esc(mk.line > 0 ? g.fav : g.dog)} −${fmtHalf(Math.abs(mk.line))}` : '';
+  const mid = !g.lined ? `<div class="score" style="font-size:13px">${g.kickoff ? etTime(g.kickoff) : ''}</div><div class="st">Line to come</div>`
+    : st.state === 'void' ? `<div class="score void-tag">${esc(String(st.detail).toUpperCase())}</div>`
+    : st.state === 'pre' ? `<div class="score" style="font-size:14px">${etTime(g.kickoff)}</div><div class="st">${mkTxt || (S.bowlLive.get(g.espn?.id)?.broadcast ? esc(S.bowlLive.get(g.espn.id).broadcast) : '')}</div>`
+    : `<div class="score">${st.favScore ?? ''}${st.favScore != null ? '–' : ''}${st.dogScore ?? ''}</div><div class="st ${st.state === 'in' ? 'in' : ''}">${esc(st.detail || 'Final')}${st.official ? ' · official' : ''}</div>${st.state === 'in' ? `<div class="coverbar"><i style="left:0;width:${(st.pFav ?? 0.5) * 100}%"></i></div>` : ''}`;
+  const split = on.fav.length && on.dog.length, wk = sameGameWeek(g);
+  return `<div class="bowl-row"><div class="bowl-hd">${ptsBadge(g)}<span>#${g.no} · ${esc(g.bowl)}</span>${g.round ? `<span class="cfp">CFP ${esc(g.round.toLowerCase())}</span>` : ''}${g.no === S.bowls.tiebreakerGame ? '<span class="cfp">Tiebreaker</span>' : ''}${split ? '<span class="split">Family split</span>' : ''}${wk ? `<span class="cfp">Also week ${S.week.week} #${wk.fav_no}</span>` : ''}</div>
+    <div class="panel game clickable" tabindex="0" data-bowl="${g.no}"><div class="side">${team('fav')}<div class="picks">${on.fav.map(bowlChip).join('')}</div></div><div class="mid">${mid}</div><div class="side r">${team('dog')}<div class="picks">${on.dog.map(bowlChip).join('')}</div></div></div></div>`;
+}
+function bowlBracket() {
+  const G = S.bowls.games.filter(g => g.round), cols = ['First round', 'Quarterfinal', 'Semifinal', 'Championship'];
+  const winner = g => { const st = bowlState(g); if (st.state !== 'post' || st.margin == null) return null; return st.margin > 0 ? g.fav : g.dog; };
+  const node = g => { const st = bowlState(g), w = winner(g);
+    const t = (nm, sp) => `<div class="bt ${w && nm === w ? 'win' : ''}">${esc(nm)}${sp ? ` <span class="muted">${sp}</span>` : ''}</div>`;
+    return `<div class="bnode clickable" data-bowl="${g.no}"><div class="bhd">${ptsBadge(g)} ${esc(g.bowl.replace(/^CFP /, ''))}</div>
+      ${g.lined ? t(g.fav, `−${fmtHalf(g.spread)}${st.state !== 'pre' && st.favScore != null ? ' · ' + st.favScore : ''}`) + t(g.dog, `+${fmtHalf(g.spread)}${st.state !== 'pre' && st.dogScore != null ? ' · ' + st.dogScore : ''}`) : t(g.seed || 'TBD', g.seed ? '(seed)' : '') + t('TBD', '')}
+      <div class="bwhen">${g.kickoff ? etShort(g.kickoff) : ''}${st.state === 'in' ? ' · <b class="warn">live</b>' : ''}</div></div>`; };
+  const pts = G.reduce((s, g) => s + g.points, 0);
+  return `<div class="panel insight"><h3>🏆 Playoff path</h3><p>The College Football Playoff games are worth ${pts.toLocaleString()} of the ${bowlTotal(S.bowls).toLocaleString()} points. Lines for the later rounds come by email; when the amended sheet is uploaded, the teams and lines fill in here.</p>
+    <div class="bracket">${cols.filter(c => G.some(g => g.round === c)).map(c => `<div class="bcol"><div class="bct">${c === 'Championship' ? 'Final' : c + 's'}${(() => { const d = G.filter(g => g.round === c && g.kickoff).map(g => g.kickoff).sort(); return d.length ? ' · ' + etShort(d[0]) + (etShort(d.at(-1)) !== etShort(d[0]) ? '–' + etShort(d.at(-1)) : '') : ''; })()}</div>${G.filter(g => g.round === c).map(node).join('')}</div>`).join('')}</div></div>`;
+}
+// Weeks + bowls: the league's season (Guru Season) total.
+function bowlSeasonPanel() {
+  const T = leagueTable(); if (!T.rows.length) return '';
+  const withB = T.rows.map(r => ({ r, b: bowlPointsFor(r.name) }));
+  const known = withB.filter(x => x.b).length, full = known >= 0.8 * T.rows.length;
+  const tot = x => x.r.total + (x.b?.pts || 0);
+  const rk = ranks(withB.map(tot));
+  const famRows = withB.map((x, i) => ({ ...x, srank: rk[i] })).filter(x => x.r.f);
+  const hist = (() => { try { const h = S.hist?.[Math.max(...Object.keys(S.hist || {}).map(Number))]; return h?.bowls ? { max: h.bowls.maxPoints, top: Math.max(...h.entries.map(e => e.total || 0)), yr: h.season } : null; } catch { return null; } })();
+  return `<div class="panel insight"><h3>➕ Weeks + bowls = the season</h3>
+    <p>The league's season standings (Guru Season) add bowl points to weekly points, and the bowl pool is worth ${bowlTotal(S.bowls).toLocaleString()} points: about as much as a whole regular season.${hist ? ` In ${hist.yr} it was worth ${hist.max.toLocaleString()}; the best weekly total was ${hist.top}.` : ''}</p>
+    <div class="tbl-wrap"><table class="mt"><thead><tr><th class="l">Name</th><th>Weeks 1–${T.weeks}</th><th>Bowls</th><th>Season</th><th>${full ? 'Rank' : ''}</th></tr></thead><tbody>
+    ${famRows.sort((a, b) => tot(b) - tot(a)).map(x => `<tr class="clickable" data-bmember="${x.r.f.key}"><td class="l">${avatar(x.r.f, 'sm')} ${esc(x.r.f.short)}</td><td class="num">${x.r.total}</td><td class="num">${x.b ? x.b.pts + (x.b.official ? '' : '<span class="muted">*</span>') : '<span class="muted">–</span>'}</td><td class="num"><b>${tot(x)}</b></td>
+      <td class="num">${full ? `#${x.srank} <span class="${x.srank < x.r.rank ? 'up' : x.srank > x.r.rank ? 'dn' : 'muted'}">${x.srank < x.r.rank ? '▲' + (x.r.rank - x.srank) : x.srank > x.r.rank ? '▼' + (x.srank - x.r.rank) : '–'}</span>` : ''}</td></tr>`).join('')}</tbody></table></div>
+    <p class="note">*Graded here from the bowl picks; the commissioner's totals replace these. ${full ? 'Arrows compare with the weeks-only rank.' : `Season ranks show once most of the league's bowl picks are loaded (${known} of ${T.rows.length} so far).`} Standings has the same Bowls and Season columns.</p></div>`;
+}
+
+// ---------- bowl cards ----------
+function openBowl(no) {
+  const g = S.bowls?.games.find(x => x.no === no); if (!g) return;
+  const draw = () => {
+    const st = bowlState(g), on = bowlFamOn(g), live = S.bowlLive.get(g.espn?.id), wk = sameGameWeek(g);
+    const kicker = `#${g.no} · ${g.bowl}${g.round ? '' : ''} · ${g.kickoff ? etFull(g.kickoff) : 'date to come'}`;
+    if (!g.lined) return `${modalHead(kicker, `${esc(g.seed || 'TBD')} <span class="muted">v</span> TBD`)}<div class="mb">
+      <p>${ptsBadge(g)} This ${g.round ? `playoff ${esc(g.round.toLowerCase())}` : 'game'} doesn't have a line yet. The commissioner emails it later${(() => { const s = S.bowls.stages?.find(s => g.no >= s.from && g.no <= s.to); return s ? `${s.linesBy ? ` (by ${etShort(s.linesBy + 'T17:00Z')})` : ''}; picks are due ${etFull(s.due)} ET` : ''; })()}.</p>
+      ${famPickList(g, on)}</div>`;
+    const cushion = st.margin == null ? null : st.margin - g.spread, pos = cushion == null ? 50 : Math.max(3, Math.min(97, 50 + cushion / 21 * 47));
+    const mk = S.bowlResearch?.[g.fav_no], lg = leagueBowlSplit(g);
+    const espnUrl = g.espn ? `https://www.espn.com/college-football/game/_/gameId/${g.espn.id}` : null;
+    return `${modalHead(kicker, `${esc(g.fav)} −${fmtHalf(g.spread)} <span class="muted">v</span> ${esc(g.dog)}`)}
+      <div class="mb">
+        ${st.state === 'pre' || st.state === 'void' ? '' : st.favScore == null ? `<div class="kv"><div><b>${esc(st.favCovers ? g.fav : g.dog)} covered</b><span>Official result from the commissioner's matrix</span></div></div>` : `<div class="kv"><div><b>${st.favScore}–${st.dogScore}</b><span>${esc(g.fav)}–${esc(g.dog)}${st.official ? ' (official)' : ''}</span></div>
+          ${cushion != null ? `<div><b>${esc(cushion > 0 ? g.fav : g.dog)}</b><span>${st.state === 'post' ? 'covered' : 'covering'} by ${fmtHalf(Math.abs(cushion))}</span></div>` : ''}
+          ${st.state === 'in' ? `<div><b>${pct(st.pFav)}</b><span>${esc(g.fav)} cover chance (live)</span></div>` : ''}</div>
+          ${cushion != null ? `<div class="gauge"><div class="zero"></div><div class="needle" style="left:${pos}%"></div></div><div class="gauge-l"><span>◀ ${esc(g.dog)} covering</span><span>on the number</span><span>${esc(g.fav)} covering ▶</span></div>` : ''}
+          ${live?.situation?.last ? `<p class="note">Last play: ${esc(live.situation.last)}</p>` : ''}`}
+        ${g.espn?.id && !db.LOCAL ? `<p class="nf-follow"><button class="btn ghost small" data-follow>${S.follows?.has(g.espn.id) ? '🔔 Following this game' : '🔕 Follow this game'}</button> <span class="muted">${S.follows?.has(g.espn.id) ? 'tap to stop' : 'get its updates on your phone'}</span></p>` : ''}
+        <h4>The numbers</h4>
+        <div class="kv"><div><b>${g.points}</b><span>Points this game is worth</span></div>
+          <div><b>${esc(g.fav)} −${fmtHalf(g.spread)}</b><span>Bowl sheet line (fixed)</span></div>
+          ${mk && !mk.noMarket && Number.isFinite(mk.line) ? `<div><b>${esc(mk.line > 0 ? g.fav : g.dog)} −${fmtHalf(Math.abs(mk.line))}</b><span>Market line now${mk.line === g.spread ? ' (same as the sheet)' : ''}</span></div>
+            <div><b>${pct(mk.p)} / ${pct(1 - mk.p)}</b><span>Cover chance at the sheet's line, favorite / underdog</span></div>` : `<div><b>No line yet</b><span>No DraftKings line on ESPN</span></div>`}
+          ${lg.n ? `<div><b>${lg.fav} / ${lg.dog}</b><span>Rest of the league on ${esc(g.fav)} / ${esc(g.dog)}</span></div>` : ''}
+          ${g.no === S.bowls.tiebreakerGame ? `<div><b>Tiebreaker</b><span>Total points in this game</span></div>` : ''}</div>
+        ${wk ? weeklyCrossRef(g, wk) : ''}
+        ${famPickList(g, on)}
+        ${espnUrl ? `<p class="note"><a href="${espnUrl}" target="_blank" rel="noopener">Open ESPN gamecast ↗</a>${g.espn.venue ? ' · ' + esc(g.espn.venue) : ''}</p>` : ''}
+      </div>`;
+  };
+  const mount = m => { bindBowls(m); $$('[data-game]', m).forEach(el => el.onclick = () => openGame(+el.dataset.game));
+    const fb = $('[data-follow]', m); if (fb) fb.onclick = async () => { const on = !S.follows?.has(g.espn.id); fb.disabled = true;
+      try { await db.setFollow(g.espn.id, null, on); S.follows ??= new Set(); on ? S.follows.add(g.espn.id) : S.follows.delete(g.espn.id); } catch { /* keep the old state */ }
+      m.innerHTML = draw(); mount(m); }; };
+  openModal(draw(), { onMount: mount });
+  modalRefresher = () => { const m = $('.modal'); if (m) { m.innerHTML = draw(); mount(m); } };
+}
+function famPickList(g, on) {
+  const row = (p, side) => `<div class="pickrow clickable" data-bmember="${p.f.key}"><span class="cf ${p.status}">${g.points}</span><div class="grow">${avatar(p.f)} <b>${esc(p.f.short)}</b></div><div class="rt">${p.status === 'won' ? `+${g.points}` : p.status || ''}</div></div>`;
+  const none = BOWL_FAM().filter(f => !on.fav.some(p => p.f === f) && !on.dog.some(p => p.f === f));
+  return `<h4>${g.lined ? `${esc(g.fav)} −${fmtHalf(g.spread)}` : esc(g.seed || 'Favorite')} backers</h4>${on.fav.map(p => row(p, 'fav')).join('') || '<div class="muted" style="font-size:13px">Nobody in the family.</div>'}
+    <h4>${g.lined ? `${esc(g.dog)} +${fmtHalf(g.spread)}` : 'Underdog'} backers</h4>${on.dog.map(p => row(p, 'dog')).join('') || '<div class="muted" style="font-size:13px">Nobody in the family.</div>'}
+    ${none.length ? `<p class="note">No pick yet: ${none.map(f => esc(f.short)).join(', ')}.${bowlStarted(g, S.bowlLive) || bowlState(g).state === 'post' ? ' This game has started, so it counts as a loss for them.' : ''}</p>` : ''}`;
+}
+// The same game on this week's sheet: two lines, two results.
+function weeklyCrossRef(b, g) {
+  const wkOn = allEntriesForGame(g), bOn = bowlFamOn(b);
+  const flip = b.fav !== g.fav && (b.fav === g.dog || teamKey(b.fav) === teamKey(g.dog));
+  const diff = flip || b.spread !== g.spread;
+  return `<h4>In both pools</h4><div class="two-pools">
+    <div class="pool clickable" data-game="${g.fav_no}"><div class="ptag wk">Week ${S.week.week} sheet · #${g.fav_no}</div><div class="pl"><b>${esc(g.fav)} −${fmtHalf(g.spread)}</b> v ${esc(g.dog)}</div>
+      ${[...wkOn.fav.map(p => ({ ...p, s: 'fav' })), ...wkOn.dog.map(p => ({ ...p, s: 'dog' }))].map(p => `<div class="verdict">${avatar(p.e.f)} ${esc(p.e.f.short)}: ${p.conf} on ${esc(p.s === 'fav' ? g.fav : g.dog)}</div>`).join('') || '<div class="muted" style="font-size:12.5px">No family picks</div>'}</div>
+    <div class="pool"><div class="ptag bw">Bowl pool #${b.no} · ${b.points} pts</div><div class="pl"><b>${esc(b.fav)} −${fmtHalf(b.spread)}</b> v ${esc(b.dog)}</div>
+      ${[...bOn.fav.map(p => ({ ...p, s: 'fav' })), ...bOn.dog.map(p => ({ ...p, s: 'dog' }))].map(p => `<div class="verdict">${avatar(p.f)} ${esc(p.f.short)}: ${esc(bowlSide(b, p.s))}</div>`).join('') || '<div class="muted" style="font-size:12.5px">No family picks</div>'}</div></div>
+    ${diff ? `<p class="note">⚠️ The two sheets ${flip ? '<b>disagree on the favorite</b>' : 'have different spreads'}. One final score, graded against each sheet's own line, so a pick can win in one pool and lose in the other.</p>` : ''}`;
+}
+const teamKey = s => String(s || '').toLowerCase().replace(/[^a-z]/g, '');
+function openBowlMember(key) {
+  const f = fam(key); if (!f) return;
+  const draw = () => {
+    const e = bowlEntryOf(f), gr = bowlGrade(e), RI = bowlRankInfo(), r = RI.of(f.pool), o = bowlOdds()?.[f.pool];
+    const leagueIn = RI.n > BOWL_FAM().filter(x => bowlEntryOf(x)).length;
+    const rows = gr.rows.map(x => { const g = x.g, st = x.st;
+      const what = x.side ? `<b>${esc(bowlSide(g, x.side))}</b> <span class="muted">v ${esc(x.side === 'fav' ? g.dog : g.fav)}</span>` : g.lined ? `<span class="muted">No pick${x.status === 'missed' ? ' (counts as a loss)' : ' yet'}: ${esc(g.fav)} v ${esc(g.dog)}</span>` : `<span class="muted">${x.team ? `Team #${x.team}` : 'No pick yet'} · line to come</span>`;
+      const where = !g.lined ? '' : st.state === 'pre' ? etTime(g.kickoff) : st.state === 'void' ? esc(st.detail) : st.favScore == null ? 'Final (official)' : `${st.favScore}–${st.dogScore} ${esc(st.detail || 'Final')}${x.cushion != null && st.state !== 'pre' ? ` · ${x.cushion > 0 ? 'covering' : 'short'} by ${fmtHalf(Math.abs(x.cushion))}` : ''}`;
+      const rt = x.status === 'won' ? `+${g.points}` : x.status === 'lost' || x.status === 'missed' ? '0' : x.side && g.lined && st.state !== 'post' ? pct(x.pSide) : '';
+      return `<div class="pickrow clickable" data-bowl="${g.no}"><span class="cf ${x.status === 'missed' ? 'lost' : x.status}">${g.points}</span><div class="grow">${what}<small>#${g.no} ${esc(g.bowl)}${where ? ' · ' + where : ''}</small></div><div class="rt">${rt}<br><span class="muted">${x.status === 'pending' && g.lined ? 'to cover' : x.status === 'open' ? 'to pick' : x.status === 'tbd' ? 'line to come' : x.status === 'missed' ? 'no pick' : x.status}</span></div></div>`; }).join('');
+    return `${modalHead(`Bowl pool ${S.bowls.season}–${String(S.bowls.season + 1).slice(2)}${leagueIn && r ? ` · #${r.rank} of ${RI.n}` : ''}`, `${esc(f.short)} <span class="muted" style="font-size:14px">${esc(f.pool)}</span>`, avatar(f, 'lg'))}
+      <div class="mb">${!e ? `<p>No bowl picks loaded for ${esc(f.short)} yet.${gr.missed ? ` Games already played without a pick count as losses: ${gr.missed} points so far.` : ''}</p>` : ''}
+        <div class="kv"><div><b>${gr.banked}</b><span>Points banked</span></div><div><b>${gr.maxPossible.toLocaleString()}</b><span>Max possible</span></div><div><b>${Math.round(gr.expected)}</b><span>Expected</span></div>
+          <div><b>${gr.w}–${gr.l}</b><span>Against the spread</span></div>${o ? `<div><b>${pct(o.pWin)}</b><span>Chance to win the ${leagueIn ? 'bowl pool' : 'family'}</span></div>` : ''}${o && leagueIn ? `<div><b>${pct(o.pTop10)}</b><span>Top-10 finish</span></div>` : ''}
+          <div><b>${gr.tiebreaker ?? '–'}</b><span>Tiebreaker (total points in #${S.bowls.tiebreakerGame})</span></div></div>
+        <h4>All ${S.bowls.games.length} games</h4>${rows}</div>`;
+  };
+  const mount = m => bindBowls(m);
+  openModal(draw(), { onMount: mount });
+  modalRefresher = () => { const m = $('.modal'); if (m) { m.innerHTML = draw(); mount(m); } };
+}
+
+// ---------- Game Day strip, the weekly card's cross-reference, the Lab section ----------
+function bowlStrip() {
+  if (!bowlOn()) return '';
+  const now = Date.now(), G = S.bowls.games.filter(g => g.lined && g.kickoff);
+  const live = G.filter(g => bowlState(g).state === 'in');
+  const soon = G.filter(g => bowlState(g).state === 'pre').sort((a, b) => Date.parse(a.kickoff) - Date.parse(b.kickoff));
+  const me = fam(S.user?.key), e = bowlEntryOf(me), gr = e ? bowlGrade(e) : null, RI = bowlRankInfo(), r = me ? RI.of(me.pool) : null;
+  const leagueIn = RI.n > BOWL_FAM().filter(x => bowlEntryOf(x)).length;
+  if (!live.length && !soon.length && !gr) return '';
+  const nearSoon = soon.filter(g => Date.parse(g.kickoff) - now < 36 * 3600e3);
+  const pickTxt = g => { const t = e?.picks?.[g.no], s = t ? teamSide(g, t) : null; return s ? `you have ${esc(bowlSide(g, s))}` : e ? 'no pick from you yet' : ''; };
+  const lines = [...live.map(g => { const st = bowlState(g); return `#${g.no} ${esc(g.bowl)} (${g.points} pts) is live: ${esc(g.fav)} ${st.favScore}, ${esc(g.dog)} ${st.dogScore}${pickTxt(g) ? ' · ' + pickTxt(g) : ''}`; }),
+    ...(nearSoon.length ? nearSoon : soon).slice(0, live.length ? 1 : 2).map(g => `Next: #${g.no} ${esc(g.bowl)} (${g.points} pts), ${etTime(g.kickoff)}${pickTxt(g) ? ' · ' + pickTxt(g) : ''}`)];
+  return `<div class="panel bowl-banner clickable" id="bowlStrip"><div><b>🏈 Bowl pool</b>${gr ? ` · you have ${gr.banked} pts${leagueIn && r ? ` (#${r.rank} of ${RI.n})` : ''}${gr.openNeed ? ` · <span class="warn">${plural(gr.openNeed, 'game')} still to pick</span>` : ''}` : ''}</div>
+    ${lines.length ? `<div class="muted">${lines.join('<br>')}</div>` : ''}<a>Open Bowls ›</a></div>`;
+}
+function bowlCrossRefOnWeekly(g) {
+  const b = sameGameBowl(g); if (!b || !b.lined) return '';
+  return weeklyCrossRef(b, g).replace('<h4>In both pools</h4>', `<h4>Also in the bowl pool <a href="#" data-bowl="${b.no}" style="font-size:12px;font-weight:600">open #${b.no} ›</a></h4>`);
+}
+function labBowls() {
+  if (!bowlOn()) return '';
+  const B = S.bowls, R = S.bowlResearch || {}, now = Date.now();
+  const famChips = g => { const on = bowlFamOn(g); return { fav: on.fav.map(bowlChip).join(''), dog: on.dog.map(bowlChip).join('') }; };
+  // Sheet vs market: the cover chance at the bowl sheet's own line, for games still to play.
+  const val = B.games.filter(g => g.lined && bowlState(g).state === 'pre' && R[g.fav_no] && !R[g.fav_no].noMarket)
+    .map(g => ({ g, p: R[g.fav_no].p, line: R[g.fav_no].line })).sort((a, b) => Math.abs(b.p - 0.5) - Math.abs(a.p - 0.5)).slice(0, 12);
+  const valRows = val.map(({ g, p, line }) => { const side = p >= 0.5 ? 'fav' : 'dog', ch = famChips(g), d = line - g.spread;
+    const move = line < 0 ? `Favorite flipped to ${esc(g.dog)}` : d === 0 ? 'Same as the sheet' : `${fmtHalf(Math.abs(d))} toward ${esc(d > 0 ? g.fav : g.dog)}`;
+    return `<tr class="row" data-bowl="${g.no}"><td class="num">${ptsBadge(g)}</td><td class="l">${esc(g.fav)} −${fmtHalf(g.spread)} v ${esc(g.dog)}<br><small class="muted">#${g.no} ${esc(g.bowl)} · ${etTime(g.kickoff)}</small></td>
+      <td class="l">${esc(line > 0 ? g.fav : g.dog)} −${fmtHalf(Math.abs(line))}<br><small class="muted">${move}</small></td><td class="l"><b>${esc(bowlSide(g, side))}</b><br><small class="muted">${pct(side === 'fav' ? p : 1 - p)} to cover</small></td>
+      <td class="l">${side === 'fav' ? ch.fav : ch.dog}${(side === 'fav' ? ch.dog : ch.fav) ? ` <span class="muted">against:</span> ${side === 'fav' ? ch.dog : ch.fav}` : ''}</td></tr>`; }).join('');
+  // Family splits, by points.
+  const splits = B.games.filter(g => { const on = bowlFamOn(g); return on.fav.length && on.dog.length; }).sort((a, b) => b.points - a.points).slice(0, 8);
+  // Against the crowd: family picks most of the league's loaded bowl cards went the other way on.
+  const lgN = Object.keys(B.picks || {}).length - BOWL_FAM().filter(f => bowlEntryOf(f)).length;
+  const lonely = lgN >= 20 ? BOWL_FAM().flatMap(f => { const e = bowlEntryOf(f); return e ? Object.entries(e.picks).map(([no, t]) => { const g = B.games.find(x => x.no === +no); const sp = g && leagueBowlSplit(g), side = g && teamSide(g, t);
+    return sp?.n >= 10 ? { f, g, side, share: (side === 'fav' ? sp.fav : sp.dog) / sp.n } : null; }).filter(x => x && x.share < 0.35) : []; }).sort((a, b) => b.g.points - a.g.points).slice(0, 6) : [];
+  return `${title('Bowl pool', 'Where the bowl sheet and the market disagree, and where the family does')}
+    <div class="grid two">
+      <div class="panel insight" style="grid-column:1/-1"><h3>📈 Sheet vs market</h3><p>The bowl sheet's lines were set in early December. Since then opt-outs, coaching changes and money have moved the market. These are the games still to play where the market most favors one side <b>at the sheet's line</b>.</p>
+        ${valRows ? `<div class="tbl-wrap"><table class="mt"><thead><tr><th>Pts</th><th class="l">Sheet</th><th class="l">Market now</th><th class="l">Better side</th><th class="l">Family on it</th></tr></thead><tbody>${valRows}</tbody></table></div>` : '<p class="muted">No market lines on ESPN yet.</p>'}
+        <p class="note">From DraftKings' lines on ESPN; even the best edges are only a few points above 50%.</p></div>
+      <div class="panel insight"><h3>⚔️ Family splits</h3>${splits.length ? splits.map(g => { const ch = famChips(g); return `<div class="stat-row clickable" data-bowl="${g.no}"><span>${ptsBadge(g)} ${esc(g.fav)} v ${esc(g.dog)}</span><span>${ch.fav} <span class="muted">v</span> ${ch.dog}</span></div>`; }).join('') : '<p>No splits yet: the family agrees on every bowl picked so far (or only one card is in).</p>'}</div>
+      ${lgN >= 20 ? `<div class="panel insight"><h3>🧭 Against the crowd</h3>${lonely.length ? lonely.map(x => `<div class="stat-row clickable" data-bowl="${x.g.no}"><span>${avatar(x.f, 'sm')} ${esc(x.f.short)}: ${esc(bowlSide(x.g, x.side))}</span><span class="num">${ptsBadge(x.g)} only ${pct(x.share)} agree</span></div>`).join('') : '<p>No family bowl pick goes against most of the league.</p>'}</div>` : ''}
+    </div>`;
+}
+
+// ---------- Upload: the bowl odds sheet (and amended sheets), entry forms, the bowl matrix ----------
+function bowlUploadCard() {
+  return `<div class="panel insight" style="margin-top:12px"><h3>🏈 Bowl pool files</h3><p>Drop any bowl file here; the app tells them apart. Nothing is saved until you confirm.</p>
+    <ul class="tight"><li><b>Bowl odds sheet (.doc)</b>: sets up every bowl and matches it to ESPN. An amended sheet later (the playoff lines) fills in those games and never touches anyone's picks.</li>
+    <li><b>Entry forms (.xls)</b>: one person's bowl picks. Partial forms are fine; a later form adds the new games and keeps the earlier picks.</li>
+    <li><b>The commissioner's bowl matrix (.xls)</b>: everyone's picks, for league ranks and odds, plus the official winners if it has them.</li></ul>
+    <div class="drop" id="dropBowls" style="margin-top:10px">Drop bowl files here or <label style="text-decoration:underline;cursor:pointer">browse<input type="file" id="fileBowls" accept=".doc,.xls,.xlsx" multiple hidden></label></div>
+    <div id="bowlsOut" class="note"></div></div>`;
+}
+async function uploadBowls(files) {
+  const out = $('#bowlsOut');
+  const docs = files.filter(f => /\.doc$/i.test(f.name)), sheets = files.filter(f => /\.xlsx?$/i.test(f.name)), other = files.filter(f => !docs.includes(f) && !sheets.includes(f));
+  if (other.length) { out.innerHTML = `<span class="err">${other.map(f => esc(f.name)).join(', ')}: bowl files are .doc (odds sheets) or .xls (picks).</span>`; return; }
+  if (docs.length > 1) { out.innerHTML = 'Drop one bowl odds sheet at a time.'; return; }
+  if (docs.length) return bowlSheetPreview(docs[0]);
+  return bowlPicksPreview(sheets);
+}
+async function bowlSheetPreview(file) {
+  const out = $('#bowlsOut'); out.innerHTML = 'Reading…';
+  if (!file.size || file.size > MAX_ODDS_BYTES) { out.innerHTML = `<span class="err">${esc(file.name)}: ${file.size ? 'too big for an odds sheet' : 'file is empty'}.</span>`; return; }
+  let sheet;
+  try { sheet = parseBowlSheet(docText((await loadXLSX()).CFB, await file.arrayBuffer())); } catch (err) { out.innerHTML = `<span class="err">Couldn't read ${esc(file.name)}: ${esc(err.message)}</span>`; return; }
+  if (!sheet.games.length) { out.innerHTML = `<span class="err">No bowl games found in ${esc(file.name)}. Is it the bowl odds sheet? (Weekly odds sheets go in the box above.)</span>`; return; }
+  const existing = await db.loadDataset('bowls');
+  const same = existing && existing.season === sheet.season;
+  let games, m = null;
+  if (same) { m = mergeBowlSheet(existing, sheet); games = m.games; } else games = sheet.games;
+  out.innerHTML = `<p class="muted">${sheet.games.length} bowl games in ${esc(file.name)}. Matching to ESPN…</p>`;
+  let unmatched;
+  try { const toMatch = games.filter(g => g.lined && !g.espn); ({ unmatched } = await matchBowls(toMatch, await aliasesJson())); }
+  catch (err) { out.innerHTML = `<span class="err">ESPN lookup failed: ${esc(err.message)}. Try again in a minute.</span>`; return; }
+  const lined = games.filter(g => g.lined), tbd = games.filter(g => !g.lined);
+  const list = (h, xs, cls = '') => xs.length ? `<h4 style="margin:10px 0 4px">${h}</h4><div class="${cls}">${xs.map(esc).join('<br>')}</div>` : '';
+  const stages = (sheet.stages || []).map(s => `${s.from === s.to ? `Game ${s.from}` : `Games ${s.from}–${s.to}`}${s.tiebreaker ? ' + tiebreaker' : ''}: due ${etFull(s.due)} ET${s.linesBy ? ` (lines by ${s.linesBy})` : ''}`);
+  const tb = games.find(g => g.no === sheet.tiebreakerGame);
+  const flagged = unmatched.length || sheet.problems.length || (m && m.changed.length) || (existing && !same);
+  out.innerHTML = `<div class="upl-sum">${pill('new', `${sheet.season}–${String(sheet.season + 1).slice(2)}: ${games.length} games`)} ${pill('same', `${lined.length} with lines`)} ${tbd.length ? pill('changed', `${tbd.length} lines to come`) : ''} ${pill(unmatched.length ? 'bad' : 'same', `${lined.length - unmatched.length}/${lined.length} found on ESPN`)}</div>
+    ${same ? `<p><b>Updating the saved bowl pool.</b> ${m.newlyLined.length ? `Newly lined: ${m.newlyLined.map(n => '#' + n).join(', ')}.` : 'No new lines.'} Picks stay as they are.</p>` : existing ? `<p class="err">A ${existing.season} bowl pool is saved. Publishing replaces it (its picks too).</p>` : ''}
+    <p>Tiebreaker: ${tb ? `#${tb.no} ${esc(tb.bowl)}${tb.lined ? ` (${esc(tb.fav)} v ${esc(tb.dog)})` : ''}` : '<span class="err">not found on the sheet</span>'}.</p>
+    ${list('Deadlines', stages)}
+    ${list('Not found on ESPN (these show without live scores)', unmatched.map(g => `#${g.no} ${g.fav} v ${g.dog} (${g.bowl})`), 'err')}
+    ${list('Lines to come', tbd.map(g => `#${g.no} ${g.bowl}${g.seed ? ` (${g.seed} v TBD)` : ''}`))}
+    ${list('Changed lines (check these: picks on them are kept as team numbers)', m?.changed || [], 'err')}
+    ${list('Sheet oddities', sheet.problems)}
+    ${flagged ? `<label style="display:flex;gap:8px;margin-top:8px"><input type="checkbox" id="bowlAck"> I've checked the flagged items above</label>` : ''}
+    <button class="btn gold" id="bowlGo" style="margin-top:10px">${same ? 'Save the update' : 'Publish the bowl pool'}</button> <button class="btn ghost" id="bowlNo" style="margin-top:10px">Cancel</button>`;
+  $('#bowlNo').onclick = () => { out.innerHTML = 'Cancelled. Nothing was saved.'; };
+  $('#bowlGo').onclick = async () => {
+    if ($('#bowlAck') && !$('#bowlAck').checked) { alert('Please tick the box to confirm the flagged items.'); return; }
+    $('#bowlGo').disabled = true;
+    try {
+      const fresh = await db.loadDataset('bowls');
+      const val = same && fresh?.season === sheet.season
+        ? { ...fresh, games: mergeBowlSheet(fresh, { games }).games.map(g => ({ ...g, espn: games.find(x => x.no === g.no)?.espn ?? g.espn })), stages: sheet.stages?.length ? sheet.stages : fresh.stages, tiebreakerGame: sheet.tiebreakerGame ?? fresh.tiebreakerGame, updated: new Date().toISOString(), source: String(file.name).slice(0, 80) }
+        : { season: sheet.season, built: new Date().toISOString(), source: String(file.name).slice(0, 80), games, tiebreakerGame: sheet.tiebreakerGame, stages: sheet.stages, picks: {}, official: null };
+      await db.saveDataset('bowls', val); S.bowls = val; bowlFullAt = 0; await refreshBowlLive().catch(() => {}); showBowlsTab();
+      out.innerHTML = `✅ ${same ? 'Updated' : 'Published'} the bowl pool (${val.games.length} games, ${val.games.filter(g => g.lined).length} with lines). The Bowls tab shows for everyone on their next refresh.`;
+    } catch (err) { out.innerHTML = `<span class="err">Save failed: ${esc(err.message)}</span>`; }
+  };
+}
+async function bowlPicksPreview(files) {
+  const out = $('#bowlsOut'); out.innerHTML = 'Reading…';
+  const probs = fileProblems(files); if (probs.length) { out.innerHTML = probs.map(esc).join('<br>'); return; }
+  const latest = await db.loadDataset('bowls');
+  if (!latest) { out.innerHTML = `<span class="err">Upload the bowl odds sheet (.doc) first, so the picks have games to go with.</span>`; return; }
+  try {
+    const all = [], fileErrors = []; let winners = null, winFile = null;
+    for (const file of files) { const r = parseBowlRows(await sheetRows(file), latest, file.name, cleanName); r.entries.forEach(e => e.file = file.name); all.push(...r.entries); fileErrors.push(...r.fileErrors); if (r.winners) { winners = r.winners; winFile = file.name; } }
+    const byLower = new Map(Object.keys(latest.picks || {}).map(n => [n.toLowerCase(), n]));
+    const rows = all.map(e => { const name = byLower.get(e.name.toLowerCase()) || e.name; e.name = name;
+      return { e, d: e.errors.length ? { status: 'rejected', changes: [], late: [] } : diffBowlEntry(latest.picks?.[name], e, latest) }; });
+    const nLined = latest.games.length;
+    const toSave = rows.filter(r => r.d.status === 'new' || r.d.status === 'changed');
+    const newWin = winners ? Object.entries(winners).filter(([k, v]) => latest.official?.winners?.[k] !== v) : [];
+    const count = s => rows.filter(r => r.d.status === s).length;
+    const label = { new: ['new', 'new'], changed: ['changed', 'changed'], unchanged: ['same', 'already loaded'], rejected: ['bad', 'rejected'] };
+    out.innerHTML = `${fileErrors.map(x => `<div class="err">${esc(x)}</div>`).join('')}
+      <div class="upl-sum">${pill('new', count('new') + ' new')} ${pill('changed', count('changed') + ' changed')} ${pill('same', count('unchanged') + ' already loaded')} ${pill('bad', count('rejected') + ' rejected')} ${newWin.length ? pill('changed', `${newWin.length} official results`) : ''}</div>
+      ${rows.length ? `<div class="tbl-wrap"><table class="upl"><thead><tr><th class="l">Entry</th><th class="l">Status</th><th class="l">Details</th></tr></thead><tbody>
+      ${rows.slice(0, 200).map(({ e, d }) => `<tr><td class="l">${esc(e.name)}${famByPool(e.name) ? ' ' + avatar(famByPool(e.name), 'sm') : ''}<br><small class="muted">${esc(e.file)}</small></td><td class="l">${pill(...label[d.status])}</td>
+        <td class="l">${[...e.errors.map(x => `<span class="err">✗ ${esc(x)}</span>`), d.merged ? `${Object.keys(d.merged).length} of ${nLined} games picked${d.tiebreaker != null ? `, tiebreaker ${d.tiebreaker}` : ', <span class="warn">no tiebreaker</span>'}` : '',
+          ...(d.changes || []).map(x => `↻ ${esc(x)}`), d.late?.length ? `<span class="warn">⚠ #${d.late.join(', #')} had already kicked off when this was uploaded. The commissioner counts a pick made after kickoff as a loss; it's graded normally here, so check the email's time.</span>` : '',
+          ...e.warnings.map(x => `<span class="muted">⚠ ${esc(x)}</span>`)].filter(Boolean).join('<br>')}</td></tr>`).join('')}</tbody></table></div>` : ''}
+      ${newWin.length ? `<p>Official results from ${esc(winFile)}: games ${newWin.map(([k]) => '#' + k).join(', ')}. These replace ESPN's scores for grading.</p>` : ''}
+      ${toSave.length || newWin.length ? `<button class="btn gold" id="bpGo" style="margin-top:10px">Save${toSave.length ? ` ${toSave.length} entr${toSave.length === 1 ? 'y' : 'ies'}` : ''}${newWin.length ? `${toSave.length ? ' and' : ''} the results` : ''}</button> <button class="btn ghost" id="bpNo" style="margin-top:10px">Cancel</button>` : '<p class="muted">Nothing new to save.</p>'}`;
+    if (!toSave.length && !newWin.length) return;
+    $('#bpNo').onclick = () => { out.innerHTML = 'Cancelled. Nothing was saved.'; };
+    $('#bpGo').onclick = async () => {
+      $('#bpGo').disabled = true;
+      try {
+        const fresh = await db.loadDataset('bowls') || latest; fresh.picks ??= {};
+        for (const { e } of toSave) { const d = diffBowlEntry(fresh.picks[e.name], e, fresh); fresh.picks[e.name] = { picks: d.merged, tiebreaker: d.tiebreaker, updated: new Date().toISOString() }; }
+        if (newWin.length) fresh.official = { ...(fresh.official || {}), winners: { ...(fresh.official?.winners || {}), ...winners }, file: String(winFile).slice(0, 80), updated: new Date().toISOString() };
+        fresh.picksUpdated = new Date().toISOString();
+        await db.saveDataset('bowls', fresh); S.bowls = fresh; bowlOddsCache = null;
+        out.innerHTML = `✅ Saved${toSave.length ? ` ${toSave.length}: ${esc(toSave.slice(0, 12).map(r => r.e.name).join(', '))}${toSave.length > 12 ? '…' : ''}` : ''}${newWin.length ? ` and ${newWin.length} official results` : ''}. Everyone sees it on their next refresh.`;
+      } catch (err) { out.innerHTML = `<span class="err">Save failed: ${esc(err.message)}</span>`; }
+    };
+  } catch (err) { out.innerHTML = `<span class="err">Couldn't read that file: ${esc(err.message)}</span>`; }
 }
 
 // ------------------------------------------------------------ SMACK TALK
@@ -1220,6 +1680,7 @@ function openGame(favNo) {
           <div><b>${stake}</b><span>Family points riding</span></div>
           <div><b>${g.home === 'fav' ? esc(g.fav) : g.home === 'dog' ? esc(g.dog) : '–'}</b><span>Home team${g.espn?.neutral ? ' (neutral site)' : ''}</span></div></div>
         ${gameWhatIf(g)}
+        ${bowlCrossRefOnWeekly(g)}
         <h4>News &amp; injuries</h4><div id="gnews">${newsHtml(g)}</div>
         <h4>${esc(g.fav)} −${fmtHalf(g.spread)} backers</h4>${rows('fav')}
         <h4>${esc(g.dog)} +${fmtHalf(g.spread)} backers</h4>${rows('dog')}
@@ -1227,7 +1688,7 @@ function openGame(favNo) {
         ${espnUrl ? `<p class="note"><a href="${espnUrl}" target="_blank" rel="noopener">Open ESPN gamecast ↗</a> · ${esc(g.espn.venue || '')}</p>` : ''}
       </div>`;
   };
-  const mount = m => { bindReactions(m, () => { m.innerHTML = draw(); mount(m); });
+  const mount = m => { bindReactions(m, () => { m.innerHTML = draw(); mount(m); }); bindBowls(m);
     const fb = $('[data-follow]', m); if (fb) fb.onclick = async () => { const on = !S.follows?.has(g.espn.id); fb.disabled = true;
       try { await db.setFollow(g.espn.id, S.week.week, on); S.follows ??= new Set(); on ? S.follows.add(g.espn.id) : S.follows.delete(g.espn.id); } catch { /* keep the old state */ }
       m.innerHTML = draw(); mount(m); }; };
@@ -1729,6 +2190,7 @@ function viewAdmin() {
         <textarea id="oddsPaste" rows="6" style="width:100%;margin-top:6px" placeholder="Open the .doc, select all, copy, and paste here"></textarea>
         <button class="btn ghost" id="oddsPasteGo" style="margin-top:6px">Read pasted text</button></details>
       <div id="oddsOut" class="note"></div></div>
+    ${bowlUploadCard()}
     ${previewCard()}
     ${recapCard()}
     ${chatAdminCard()}
@@ -1739,7 +2201,7 @@ function viewAdmin() {
 `;
   const wire = (drop, input, fn) => { const d = $(drop); d.ondragover = e => { e.preventDefault(); d.classList.add('over'); }; d.ondragleave = () => d.classList.remove('over');
     d.ondrop = e => { e.preventDefault(); d.classList.remove('over'); fn([...e.dataTransfer.files]); }; $(input).onchange = e => fn([...e.target.files]); };
-  wire('#dropPicks', '#filePicks', uploadPicks); wire('#dropTotals', '#fileTotals', uploadTotals); wire('#dropOdds', '#fileOdds', uploadOdds);
+  wire('#dropPicks', '#filePicks', uploadPicks); wire('#dropTotals', '#fileTotals', uploadTotals); wire('#dropOdds', '#fileOdds', uploadOdds); wire('#dropBowls', '#fileBowls', uploadBowls);
   $('#oddsPasteGo').onclick = () => { const t = $('#oddsPaste').value; if (t.trim()) oddsPreview(t, 'pasted text'); };
   bindChatAdmin();
   $('#pvGo')?.addEventListener('click', async () => { const out = $('#pvOut'); $('#pvGo').disabled = true;
@@ -1902,7 +2364,7 @@ async function uploadTotals(files) {
     const d = diffTotals(latest.members, members);
     const list = (h, xs, cls = '') => xs.length ? `<h4 style="margin:10px 0 4px">${h}</h4><div class="${cls}">${xs.slice(0, 40).map(esc).join('<br>')}${xs.length > 40 ? `<br>…and ${xs.length - 40} more` : ''}</div>` : '';
     if (d.unchanged && !errors.length) { out.innerHTML = `${pill('same', 'already loaded')} This workbook matches the current standings (${members.length} entries). Nothing to save.`; return; }
-    out.innerHTML = `<div class="upl-sum">${pill('new', members.length + ' entries')} ${d.filledWeeks.length ? pill('changed', 'new scores: week ' + d.filledWeeks.join(', ')) : ''} ${d.corrections.length ? pill('bad', d.corrections.length + ' past scores changed') : ''} ${errors.length ? pill('bad', errors.length + ' problems') : ''}</div>
+    out.innerHTML = `<div class="upl-sum">${pill('new', members.length + ' entries')} ${d.filledWeeks.length ? pill('changed', 'new scores: week ' + d.filledWeeks.join(', ')) : ''} ${d.corrections.length ? pill('bad', d.corrections.length + ' past scores changed') : ''} ${d.bowls ? pill('changed', `bowl points for ${d.bowls}`) : ''} ${errors.length ? pill('bad', errors.length + ' problems') : ''}</div>
       ${list('Problems (these cells are left blank)', errors, 'err')}
       ${list('Past scores that would change (double-check these)', d.corrections)}
       ${list('New entries', d.added)}${list('Entries missing from this file (would be removed)', d.removed, 'err')}

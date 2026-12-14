@@ -23,6 +23,7 @@ import { fetchLive, gameState, gradeEntry, indexGames, fmtHalf } from '../js/liv
 import { buildModel } from '../js/model.js';
 import { simulateWeek, describeWhatIf, fieldModel } from '../js/sim.js';
 import { buildBrief } from '../js/brief.js';
+import { bowlBrief, bowlWeek, bowlsActive, simulateBowls } from '../js/bowls.js';
 import { buildContext, scoutingReport, reportText, historySummary, teamsInText, teamPickText, teamLeaderboard, personSplits } from '../js/profile.js';
 import { samePerson } from '../js/names.js';
 import { leagueStorylines } from '../js/storylines.js';
@@ -67,11 +68,20 @@ async function loadPool() {
   const week = await dataset(`week${settings.currentWeek}`);
   const roster = (await dataset('roster')) || {};
   const league = await dataset('league');
+  const bowls = await dataset('bowls');
   PRONOUNS = (await dataset('pronouns')) || {};
   if (!ARCHIVE_AT || Date.now() - ARCHIVE_AT > 30 * 60e3) { const got = await Promise.all(HISTORY_SEASONS.map(y => dataset(`history${y}`))); ARCHIVES = Object.fromEntries(HISTORY_SEASONS.map((y, i) => [y, got[i]]).filter(([, a]) => a)); ARCHIVE_AT = Date.now(); }
   const fam = FAMILY.map(f => ({ ...f, pool: roster[f.key] ?? f.pool }));
   if (TEST_PICKS && week) week.picks = { ...week.picks, ...JSON.parse(fs.readFileSync(TEST_PICKS, 'utf8')) };
-  return { settings, week, fam, league };
+  return { settings, week, fam, league, bowls };
+}
+// The bowl pool, for answering questions (scores fetched on demand: questions are rare).
+async function bowlFacts(P) {
+  if (!bowlsActive(P.bowls)) return '';
+  try {
+    const W = bowlWeek(P.bowls), live = await fetchLive(W), research = buildModel(W, live);
+    return bowlBrief(P.bowls, live, research, P.fam.filter(f => !f.shadow && f.pool), simulateBowls(P.bowls, live, research));
+  } catch (err) { log('bowl facts failed:', err.message); return ''; }
 }
 
 // ---------------------------------------------------------------- facts
@@ -686,7 +696,8 @@ async function tick() {
     if (people.length) log('scouting reports for:', people.join(', '));
     const brief = (C ? buildBrief({ week: P.week, live, model: P.week.research, league: P.league, fam: P.fam, sim: C.sim, history, storylines, news: newsBrief }) : 'No picks loaded yet.') + (reports ? '\n\nSCOUTING REPORTS FOR PEOPLE IN THE QUESTION:\n' + reports : '')
       + (teamFacts ? "\n\nTEAM PICK HISTORY (every pick each person made on that team's games; FOR = picked that team, AGAINST = picked its opponent):\n" + teamFacts : '')
-      + (boardFacts ? '\n\n' + boardFacts : '') + (splitFacts ? '\n\n' + splitFacts : '');
+      + (boardFacts ? '\n\n' + boardFacts : '') + (splitFacts ? '\n\n' + splitFacts : '')
+      + await bowlFacts(P).then(t => (t ? '\n\n' + t : ''));
     const [scenario, queryFacts] = await Promise.all([C ? parseScenario(P, live, question) : [], planQuery(P, live, hctx, question, asker)]);
     const scen = scenario.length ? scenarioFacts(P, live, C, scenario) : '';
     if (scenario.length) log('scenario:', scenario.map(s => `${s.fav_no}:${s.fav_covers ? 'fav' : 'dog'}`).join(','));

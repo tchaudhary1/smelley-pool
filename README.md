@@ -30,6 +30,10 @@ new week: the games are matched to ESPN, a preview flags anything odd, and **Pub
 makes it the current week (an existing week is never overwritten). Pick sheets and the yearly-totals
 workbook go in the same way, so no command line is needed.
 
+In bowl season, the Upload tab's **Bowl pool files** box takes the bowl odds sheet (`.doc`), any amended
+sheet with the playoff lines, entry forms and the commissioner's bowl matrix. Publishing the bowl sheet
+turns on the **Bowls** tab for everyone.
+
 The command-line route still works, using the same `.doc` reader (`js/doc.js`), parser and ESPN matcher (`js/odds.js`):
 
 ```bash
