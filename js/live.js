@@ -50,6 +50,24 @@ export async function fetchLive(week) {
       }
     } catch (err) { console.warn('ESPN fetch failed', url, err); }
   }));
+  // A game can drop out of the daily scoreboard: once bowl season starts, ESPN's college scoreboard
+  // for a December date lists bowl games instead (Army-Navy, Dec 2026). Fetch those one by one.
+  const missing = week.games.filter(g => g.espn && !out.has(g.espn.id));
+  await Promise.all(missing.map(async g => {
+    const url = `https://site.api.espn.com/apis/site/v2/sports/football/${SPORT_PATH[g.espn.sport]}/summary?event=${g.espn.id}`;
+    try {
+      const j = await fetch(url).then(r => r.json());
+      const c = j.header?.competitions?.[0]; if (!c) return;
+      const st = c.status;
+      const teams = {};
+      for (const t of c.competitors || []) teams[t.team.abbreviation] = { score: Number(t.score || 0), home: t.homeAway === 'home', line: NaN, odds: NaN, openLine: NaN };
+      out.set(g.espn.id, {
+        state: st.type.state, voided: /POSTPONED|CANCEL/i.test(st.type.name || ''), completed: st.type.completed,
+        detail: st.type.shortDetail, period: st.period, clock: st.displayClock, clockSec: st.clock,
+        teams, situation: null, odds: null, broadcast: c.broadcasts?.[0]?.media?.shortName || null,
+      });
+    } catch (err) { console.warn('ESPN summary fetch failed', url, err); }
+  }));
   return out;
 }
 
