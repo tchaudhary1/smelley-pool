@@ -6,7 +6,8 @@
 //   4. function secrets, the Vault secret and supabase/003_notifications.sql (Management API)
 //   5. deploy notify-chat, notify-games, push-test (Supabase CLI) and smoke-test them
 //
-//   node tools/deploy-notifications.mjs [--skip-sql] [--functions-only]
+//   node tools/deploy-notifications.mjs [--skip-sql] [--functions-only] [--yes]
+//   (--yes: confirm the production deploy; newer Supabase CLIs refuse non-interactive deploys without it)
 //
 // Needs SUPABASE_ACCESS_TOKEN (a personal access token from supabase.com/dashboard/account/tokens).
 // Secrets are never printed or passed on a command line.
@@ -62,7 +63,7 @@ if (!args.has('--functions-only')) {
 // 5. Deploy (bundled on Supabase's side, no Docker) and smoke-test.
 const env = { ...process.env, SUPABASE_ACCESS_TOKEN: TOKEN };
 for (const fn of ['notify-chat', 'notify-games', 'push-test']) {
-  execFileSync(process.platform === 'win32' ? 'npx.cmd' : 'npx', ['--yes', 'supabase@latest', 'functions', 'deploy', fn, '--project-ref', REF, '--no-verify-jwt', '--use-api'], { stdio: 'inherit', env, shell: process.platform === 'win32' });
+  execFileSync(process.platform === 'win32' ? 'npx.cmd' : 'npx', ['--yes', 'supabase@latest', 'functions', 'deploy', fn, '--project-ref', REF, '--no-verify-jwt', '--use-api', ...(args.has('--yes') ? ['--yes'] : [])], { stdio: 'inherit', env, shell: process.platform === 'win32' });
 }
 const call = (fn, headers = {}) => fetch(`https://${REF}.supabase.co/functions/v1/${fn}`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: '{}' }).then(async r => `${r.status} ${(await r.text()).slice(0, 160)}`);
 console.log('smoke: notify-games without the secret ->', await call('notify-games'));
