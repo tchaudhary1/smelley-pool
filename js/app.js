@@ -301,6 +301,7 @@ async function start() {
     S.settings = settings || { currentWeek: CURRENT_WEEK };
     const wk = settings?.currentWeek ?? CURRENT_WEEK;
     [S.league, S.week, S.bowls] = await Promise.all([db.loadDataset('league'), db.loadDataset(`week${wk}`), db.loadDataset('bowls').catch(() => null)]);
+    canonBowls(S.bowls);
   } catch (err) { $('#main').innerHTML = `<div class="empty">Couldn't load pool data: ${esc(err.message)}</div>`; return; }
   if (!S.week) { $('#main').innerHTML = `<div class="empty">No data for this week yet.</div>`; return; }
   showBowlsTab();
@@ -434,7 +435,7 @@ async function syncData() {
     }
     if (changed.includes('league')) { const l = await db.loadDataset('league'); if (l) S.league = l; }
     if (changed.includes(wkKey)) { const w = await db.loadDataset(wkKey); if (w) S.week = w; }
-    if (changed.includes('bowls')) { const b = await db.loadDataset('bowls'); if (b) { S.bowls = b; bowlFullAt = 0; await refreshBowlLive().catch(() => {}); showBowlsTab(); } }
+    if (changed.includes('bowls')) { const b = await db.loadDataset('bowls'); if (b) { S.bowls = canonBowls(b); bowlFullAt = 0; await refreshBowlLive().catch(() => {}); showBowlsTab(); } }
   } catch { return; }
   if (S.hist) S.ctx = buildContext({ archives: S.hist, league: S.league });   // scouting "neighborhood" uses this season's standings
   recompute();
@@ -1061,6 +1062,19 @@ function shadowList() {
 // Its own tab while it runs, plus a strip on Game Day, Bowls/Season columns in Standings, a Pick Lab
 // section, and a cross-reference on any game that's in both pools.
 const BOWL_FAM = () => FAMILY.filter(f => !f.shadow && f.pool);
+// Family bowl entries are keyed by the family member's pool name, whatever case or spelling the
+// entry form used ("SHANNON SMELLEY"); everything else (cards, ranks, odds, alerts) looks them up by it.
+const famBowlKey = name => BOWL_FAM().find(f => f.pool === name || samePerson(f.pool, name))?.pool || null;
+function canonBowls(b) {
+  if (!b?.picks) return b;
+  for (const k of Object.keys(b.picks)) {
+    const p = famBowlKey(k); if (!p || p === k) continue;
+    const [a, z] = [b.picks[p], b.picks[k]].filter(Boolean).sort((x, y) => String(x.updated || '').localeCompare(String(y.updated || '')));
+    b.picks[p] = z ? { picks: { ...a.picks, ...z.picks }, tiebreaker: z.tiebreaker ?? a.tiebreaker, updated: z.updated || a.updated } : a;
+    delete b.picks[k];
+  }
+  return b;
+}
 const bowlOn = () => bowlsActive(S.bowls);
 function showBowlsTab() { $('#bowlsTab')?.classList.toggle('hidden', !bowlOn()); S.tabEdges?.(); }
 const bowlEntryOf = f => (f?.pool ? S.bowls?.picks?.[f.pool] : null) || null;
@@ -1459,13 +1473,13 @@ async function bowlSheetPreview(file) {
 async function bowlPicksPreview(files) {
   const out = $('#bowlsOut'); out.innerHTML = 'Reading…';
   const probs = fileProblems(files); if (probs.length) { out.innerHTML = probs.map(esc).join('<br>'); return; }
-  const latest = await db.loadDataset('bowls');
+  const latest = canonBowls(await db.loadDataset('bowls'));
   if (!latest) { out.innerHTML = `<span class="err">Upload the bowl odds sheet (.doc) first, so the picks have games to go with.</span>`; return; }
   try {
     const all = [], fileErrors = []; let winners = null, winFile = null;
     for (const file of files) { const r = parseBowlRows(await sheetRows(file), latest, file.name, cleanName); r.entries.forEach(e => e.file = file.name); all.push(...r.entries); fileErrors.push(...r.fileErrors); if (r.winners) { winners = r.winners; winFile = file.name; } }
     const byLower = new Map(Object.keys(latest.picks || {}).map(n => [n.toLowerCase(), n]));
-    const rows = all.map(e => { const name = byLower.get(e.name.toLowerCase()) || e.name; e.name = name;
+    const rows = all.map(e => { const name = famBowlKey(e.name) || byLower.get(e.name.toLowerCase()) || e.name; e.name = name;
       return { e, d: e.errors.length ? { status: 'rejected', changes: [], late: [] } : diffBowlEntry(latest.picks?.[name], e, latest) }; });
     const nLined = latest.games.length;
     const toSave = rows.filter(r => r.d.status === 'new' || r.d.status === 'changed');
@@ -1486,7 +1500,7 @@ async function bowlPicksPreview(files) {
     $('#bpGo').onclick = async () => {
       $('#bpGo').disabled = true;
       try {
-        const fresh = await db.loadDataset('bowls') || latest; fresh.picks ??= {};
+        const fresh = canonBowls(await db.loadDataset('bowls')) || latest; fresh.picks ??= {};
         for (const { e } of toSave) { const d = diffBowlEntry(fresh.picks[e.name], e, fresh); fresh.picks[e.name] = { picks: d.merged, tiebreaker: d.tiebreaker, updated: new Date().toISOString() }; }
         if (newWin.length) fresh.official = { ...(fresh.official || {}), winners: { ...(fresh.official?.winners || {}), ...winners }, file: String(winFile).slice(0, 80), updated: new Date().toISOString() };
         fresh.picksUpdated = new Date().toISOString();
