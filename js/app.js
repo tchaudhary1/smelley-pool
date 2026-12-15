@@ -1063,7 +1063,7 @@ function shadowList() {
 // section, and a cross-reference on any game that's in both pools.
 const BOWL_FAM = () => FAMILY.filter(f => !f.shadow && f.pool);
 // Family bowl entries are keyed by the family member's pool name, whatever case or spelling the
-// entry form used ("SHANNON SMELLEY"); everything else (cards, ranks, odds, alerts) looks them up by it.
+// entry form used ("JANE DOE"); everything else (cards, ranks, odds, alerts) looks them up by it.
 const famBowlKey = name => BOWL_FAM().find(f => f.pool === name || samePerson(f.pool, name))?.pool || null;
 function canonBowls(b) {
   if (!b?.picks) return b;
