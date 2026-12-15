@@ -643,5 +643,7 @@ table.mt .l { text-align: left; } table.mt tr.row, table.mt tr.clickable { curso
 .bowl-banner { display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: center; padding: 10px 14px; border-left: 4px solid var(--rust); font-size: 13.5px; margin-top: 14px; }
 .bowl-banner > div:first-child { flex: 1 1 auto; } .bowl-banner .muted { flex-basis: 100%; order: 2; } .bowl-banner a { font-weight: 700; color: var(--rust); white-space: nowrap; }
 ul.tight { margin: 6px 0; padding-left: 18px; font-size: 13.5px; color: var(--ink-2); }
-@media (max-width: 520px) { .lad-who { width: 22px; } .lad-who span { display: none; } .lad-axis { margin-left: 30px; } .lad-cells { height: 18px; } }
+.lad-row.me { background: color-mix(in srgb, var(--c) 10%, transparent); box-shadow: 0 0 0 2px var(--c); border-radius: 6px; padding: 3px 4px; margin: 6px -4px; }
+.lad-who small { font-weight: 600; color: var(--ink-3); }
+@media (max-width: 520px) { .lad-row { flex-wrap: wrap; gap: 3px; } .lad-who { width: 100%; font-size: 12px; } .lad-who .av { width: 18px; height: 18px; font-size: 10px; } .lad-cells { flex-basis: 100%; height: 18px; } .lad-axis { margin-left: 0; } }
 .mini i.tbd, .lad-cells i.tbd, .legend i.tbd { background: repeating-linear-gradient(90deg, var(--line) 0 2px, var(--panel-2) 2px 5px); }
