@@ -597,6 +597,7 @@ td.left-cell { white-space: nowrap; }
 .how summary { cursor: pointer; list-style: none; } .how summary::-webkit-details-marker { display: none; }
 .how summary::after { content: ' ▾'; color: var(--ink-3); } .how[open] summary::after { content: ' ▴'; }
 .how p { margin-top: 6px; }
+.howto { margin-bottom: 14px; } .howto ul.tight li { margin: 3px 0; } #thExplain:empty { display: none; } th[data-explain] { cursor: help; }
 .stages { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 8px; margin: 8px 0 10px; }
 .stage { display: flex; gap: 8px; align-items: flex-start; font-size: 13px; padding: 8px; border-radius: 10px; background: var(--panel-2); border: 1px solid var(--line); }
 .stage i { font-style: normal; width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; font-weight: 800; font-size: 12px; background: var(--line-2); color: var(--ink); flex: none; }

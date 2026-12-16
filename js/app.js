@@ -515,7 +515,10 @@ function leagueTable() {
   const wr = []; for (let w = 0; w < weeks; w++) { const rr = ranks(rows.map(r => r.weeks[w])); rows.forEach((r, i) => (r.wrank ??= [])[w] = rr[i]); wr.push(rr); }
   rows.forEach(r => r.rankLabel = (rows.filter(o => o.total === r.total).length > 1 ? 'T-' : '#') + r.rank);
   rows.sort((a, b) => a.rank - b.rank || a.name.localeCompare(b.name));
-  return { rows, weeks, n: rows.length, leader: rows[0]?.total ?? 0 };
+  // Bowl points are only comparable across the league once most entries have them (the commissioner's
+  // totals or the bowl matrix). Until then they're provisional: the family's own, graded from their picks.
+  const bowlKnown = rows.filter(r => r.bowls).length, bowlFull = bowlKnown >= 0.8 * rows.length;
+  return { rows, weeks, n: rows.length, leader: rows[0]?.total ?? 0, bowlKnown, bowlFull };
 }
 function shadowRow() {
   const f = FAMILY.find(x => x.shadow); const sc = S.league?.shadowScores || {};
@@ -569,6 +572,30 @@ function render() {
   updateUnread();
 }
 function title(t, sub = '') { return `<div class="section-title"><h2>${t}</h2>${sub ? `<span class="sub">${sub}</span>` : ''}</div>`; }
+// "How to read this" panel at the top of a screen. Open on someone's first visit to that screen (remembered on
+// their device), closed after; within a visit it stays however they left it, even as live scores redraw the page.
+function howTo(id, heading, items, helpId) {
+  S.howOpen ??= {};
+  if (!(id in S.howOpen)) {
+    let seen = false;
+    try { seen = !!localStorage.getItem('sp.howSeen.' + id); localStorage.setItem('sp.howSeen.' + id, '1'); } catch { /* private mode: open each visit */ }
+    S.howOpen[id] = !seen;
+  }
+  return `<details class="panel insight how howto" data-how="${id}" ${S.howOpen[id] ? 'open' : ''}><summary><h3 style="display:inline">${heading}</h3></summary>
+    <ul class="tight">${items.filter(Boolean).map(x => `<li>${x}</li>`).join('')}</ul>${helpId ? `<p class="note"><a href="#" data-help="${helpId}">More in Help →</a></p>` : ''}</details>`;
+}
+document.addEventListener('toggle', e => { const d = e.target; if (d?.dataset?.how) (S.howOpen ??= {})[d.dataset.how] = d.open; }, true);
+document.addEventListener('click', e => {
+  const a = e.target.closest?.('[data-help]'); if (!a) return;
+  e.preventDefault(); const id = a.dataset.help;
+  (S.helpOpen ??= new Set()).add(id); S.helpQ = ''; $('.modal')?.remove(); go('help');
+  setTimeout(() => document.getElementById('help-' + id)?.scrollIntoView({ block: 'start' }), 50);
+});
+// Tap a table heading with data-explain (phones have no hover tooltips): its meaning shows under the table.
+document.addEventListener('click', e => {
+  const th = e.target.closest?.('th[data-explain]'); if (!th) return;
+  const out = $('#thExplain'); if (out) out.innerHTML = `<b>${esc(th.textContent.trim())}</b>: ${esc(th.dataset.explain)}`;
+});
 
 // ------------------------------------------------------------ GAME DAY
 function viewGameDay() {
@@ -584,7 +611,14 @@ function viewGameDay() {
         <div class="pips">${pips}</div>${grade.partial ? `<div class="muted" style="font-size:12px;margin-top:4px">Partial card: ${10 - grade.missingConf.length} of 10 picks in</div>` : ''}` : `<div class="none">Picks not in yet</div>`}
       <div class="rankline">${season}</div></div>`;
   }).join('');
+  const how = howTo('gameday', 'ℹ️ How to read Game Day', [
+    `One card per family member for week ${S.week.week}. <b>pts banked</b> = points already won. <b>Live +N</b> = points on games being played that are covering right now (not locked in yet). <b>Max</b> = the most they can still finish with. <b>Exp</b> = a best guess at the final score.`,
+    `The numbered boxes are the picks, 10 points on the left down to 1: <b>solid green</b> won, <b>red crossed out</b> lost, <b>green outline</b> covering right now, <b>orange outline</b> not covering right now, <b>grey</b> not started.`,
+    `Every pick is graded against <b>the pool's printed spread</b>, not today's betting line, so a team can win the game and still lose the pick.`,
+    `<b>Season</b> on each card is the official league rank from the commissioner's weekly totals; this week's live points don't move it until the week is official.`,
+  ], 'family-card');
   $('#main').innerHTML = `${bowlStrip()}${title(`Week ${S.week.week} family scoreboard`, 'Tap anyone for their card')}
+    ${how}
     <div class="grid fam">${cards}</div>
     ${title('Lead Watch', `${esc(MOTTO_EN)}. Live games where a family pick is on the line`)}
     <div class="leadwatch" id="lw">${leadWatch()}</div>
@@ -708,7 +742,8 @@ function viewStandings() {
   // Sort: season rank (default), this week's points, games left this week, or season total + this week.
   // The # column stays the season rank. Entries with nothing known for the week sort last.
   const showBowls = bowlOn() || T.rows.some(r => r.bowls?.official);
-  const sort = STAND_SORTS[S.standSort] && (S.standSort !== 'withbowls' || showBowls) ? S.standSort : 'season';
+  const seasonOk = showBowls && T.bowlFull;   // Season column and Weeks + bowls sort only once bowl points cover the league
+  const sort = STAND_SORTS[S.standSort] && (S.standSort !== 'withbowls' || seasonOk) ? S.standSort : 'season';
   const unknownLast = (a, b) => (a == null) - (b == null);
   const by = {
     week: (a, b) => unknownLast(a.cur, b.cur) || (b.cur ?? 0) - (a.cur ?? 0),
@@ -726,10 +761,10 @@ function viewStandings() {
     ${r.weeks.map((v, i) => `<td class="num wk" title="Week rank ${r.wrank?.[i] ?? '–'}">${v ?? '–'}</td>`).join('')}
     <td class="num">${r.cur == null ? '<span class="muted">–</span>' : `${r.cur}${r.curLive ? '<span class="muted">*</span>' : ''}`}</td>
     ${showLeft ? `<td class="num left-cell">${r.left == null ? '<span class="muted">–</span>' : r.left ? `${r.left} <span class="muted">· ${r.inPlay}</span>` : '<span class="muted">0</span>'}</td>` : ''}
-    <td class="num">${withMode ? `<b>${r.withCur}</b>` : bowlMode ? r.total : `<b>${r.total}</b>`}</td>${showBowls ? `<td class="num">${bowlCell(r)}</td><td class="num">${bowlMode ? `<b>${r.season}</b>` : r.season}</td>` : ''}
+    <td class="num">${withMode ? `<b>${r.withCur}</b>` : bowlMode ? r.total : `<b>${r.total}</b>`}</td>${showBowls ? `<td class="num">${bowlCell(r)}</td>` : ''}${seasonOk ? `<td class="num">${bowlMode ? `<b>${r.season}</b>` : r.season}</td>` : ''}
     <td class="num muted">${bowlMode ? (r.season === leadSeason ? '—' : '−' + (leadSeason - r.season)) : withMode ? (r.withCur === leadWith ? '—' : '−' + (leadWith - r.withCur)) : r.rank === 1 ? '—' : '−' + (T.leader - r.total)}</td><td class="num pc">${pctile(r.rank, T.n)}</td></tr>`;
   const ghost = `<tr class="ghost row" style="--c:${sh.f.color}" data-member="tarun"><td>—</td><td class="l nm-cell">${avatar(sh.f)} Shadow card <span class="shadow-tag">unofficial</span></td>
-    ${sh.weeks.map(v => `<td class="num wk">${v ?? '–'}</td>`).join('')}<td class="num">${sh.cur ?? '–'}<span class="muted">*</span></td>${showLeft ? '<td></td>' : ''}<td class="num">${withMode ? sh.total + (sh.cur || 0) : sh.total}</td>${showBowls ? '<td></td><td></td>' : ''}<td class="muted">since W${sh.since}</td><td class="pc"></td></tr>`;
+    ${sh.weeks.map(v => `<td class="num wk">${v ?? '–'}</td>`).join('')}<td class="num">${sh.cur ?? '–'}<span class="muted">*</span></td>${showLeft ? '<td></td>' : ''}<td class="num">${withMode ? sh.total + (sh.cur || 0) : sh.total}</td>${showBowls ? '<td></td>' : ''}${seasonOk ? '<td></td>' : ''}<td class="muted">since W${sh.since}</td><td class="pc"></td></tr>`;
 
   const fams = T.rows.filter(r => r.f);
   const cols = Array.from({ length: T.weeks }, (_, w) => T.rows.map(r => r.weeks[w]));
@@ -737,14 +772,25 @@ function viewStandings() {
   const medCum = Array.from({ length: T.weeks }, (_, w) => median(T.rows.map(r => cumul(r)[w])));
   const top10 = Array.from({ length: T.weeks }, (_, w) => { const s = T.rows.map(r => cumul(r)[w]).sort((a, b) => b - a); return s[9]; });
 
+  const liveWk = T.rows.some(r => r.curLive);
+  const how = howTo('standings', 'ℹ️ How to read the standings', [
+    `<b>What it ranks:</b> each entry's weekly points added up, weeks 1–${T.weeks}, from the commissioner's official totals. <b>#</b> is the rank (<b>T-</b> means tied), <b>Back</b> is points behind first place, and <b>Pctl</b> is the share of the league you're ahead of (90 = ahead of 90%).`,
+    liveWk ? `<b>W${cw}</b> is this week so far, live from ESPN for the picks we have (marked *). It doesn't change anyone's rank until the commissioner posts the week's official scores.` : '',
+    showLeft ? `<b>Left</b> is games still to play this week · the points riding on them ("3 · 17" = 3 games, 17 points).` : '',
+    showBowls && !seasonOk ? `<b>Bowls* are provisional.</b> Only ${T.bowlKnown} of ${T.n} entries have bowl picks loaded (mostly the family), so bowl points don't change anyone's rank yet. Once the commissioner's bowl results are in, a <b>Season</b> column (weeks + bowls, the league's Guru Season total) and a <b>Weeks + bowls</b> sort appear.` : '',
+    seasonOk ? `<b>Season</b> is weeks + bowls, the league's Guru Season total; sort by <b>Weeks + bowls</b> to rank by it. A * on bowl points means graded here, before the commissioner's official bowl totals.` : '',
+    `<b>Sort by</b> shows other views (this week, games left…); <b>#</b> always stays the weekly-points rank. Tap any name for that person's card. The striped <b>shadow card</b> row is Tarun's unofficial card and isn't ranked.`,
+  ], 'standings');
   $('#main').innerHTML = `${title('League standings', `${T.n} entries · through week ${T.weeks}${S.week.picks ? ` · W${cw} column is live for the picks we have*` : ''}`)}
+    ${how}
     <div class="filters"><button class="chip ${S.famOnly ? 'on' : ''}" id="fOnly">Family only</button><button class="chip ${!S.famOnly ? 'on' : ''}" id="fAll">Whole league</button>
       <input class="search" id="srch" placeholder="Search a name…" value="${esc(S.search)}"></div>
-    <div class="filters sort-row"><span class="muted sort-lbl">Sort by</span>${Object.entries(STAND_SORTS).filter(([k]) => k !== 'withbowls' || showBowls).map(([k, v]) => `<button class="chip ${sort === k ? 'on' : ''}" data-sort="${k}">${v.replace('W#', 'W' + cw)}</button>`).join('')}</div>
-    ${sort !== 'season' ? `<div class="note" style="margin:-4px 0 8px">Sorted by ${{ week: `week ${cw} points so far`, left: `games still to play in week ${cw} (then the points riding on them)`, withweek: `season total plus week ${cw} so far`, withbowls: `weekly total plus bowl pool points: the league's season (Guru Season) total. Entries with no bowl picks loaded count 0 bowl points for now` }[sort]}. # is still the weekly-points rank.</div>` : ''}
-    <div class="panel tbl-wrap"><table><thead><tr><th>#</th><th class="l">Name</th>${wkCols.map(c => `<th class="wk">${c}</th>`).join('')}<th class="sortable" data-sort="week" title="Sort by this week">W${cw}</th>${showLeft ? '<th class="sortable" data-sort="left" title="Games left · points still in play">Left</th>' : ''}<th class="sortable" data-sort="season" title="Sort by season rank">${withMode ? `Total+W${cw}` : showBowls ? 'Weeks' : 'Total'}</th>${showBowls ? '<th class="sortable" data-sort="withbowls" title="Bowl pool points">Bowls</th><th class="sortable" data-sort="withbowls" title="Weeks + bowls (Guru Season)">Season</th>' : ''}<th>Back</th><th class="pc">Pctl</th></tr></thead>
+    <div class="filters sort-row"><span class="muted sort-lbl">Sort by</span>${Object.entries(STAND_SORTS).filter(([k]) => k !== 'withbowls' || seasonOk).map(([k, v]) => `<button class="chip ${sort === k ? 'on' : ''}" data-sort="${k}">${v.replace('W#', 'W' + cw)}</button>`).join('')}</div>
+    ${sort !== 'season' ? `<div class="note" style="margin:-4px 0 8px">Sorted by ${{ week: `week ${cw} points so far`, left: `games still to play in week ${cw} (then the points riding on them)`, withweek: `season total plus week ${cw} so far`, withbowls: `weekly total plus bowl pool points: the league's season (Guru Season) total` }[sort]}. # is still the weekly-points rank.</div>` : ''}
+    <div class="panel tbl-wrap"><table><thead><tr><th data-explain="League rank by weekly points. T- means tied.">#</th><th class="l">Name</th>${wkCols.map(c => `<th class="wk">${c}</th>`).join('')}<th class="sortable" data-sort="week" title="Sort by this week">W${cw}</th>${showLeft ? '<th class="sortable" data-sort="left" title="Games left · points still in play">Left</th>' : ''}<th class="sortable" data-sort="season" title="Sort by season rank">${withMode ? `Total+W${cw}` : showBowls ? 'Weeks' : 'Total'}</th>${showBowls ? (seasonOk ? '<th class="sortable" data-sort="withbowls" title="Bowl pool points">Bowls</th>' : `<th data-explain="Provisional bowl pool points, graded from the bowl picks loaded so far (${T.bowlKnown} of ${T.n} entries). They don't count toward rank until the commissioner's bowl results are loaded.">Bowls*</th>`) : ''}${seasonOk ? '<th class="sortable" data-sort="withbowls" title="Weeks + bowls (Guru Season)">Season</th>' : ''}<th data-explain="Points behind first place, in whichever total the table is sorted by.">Back</th><th class="pc" data-explain="Percentile: the share of the league this entry is ahead of. 90 = ahead of 90%.">Pctl</th></tr></thead>
       <tbody>${rows.map(tr).join('')}${S.famOnly || !q ? ghost : ''}</tbody></table></div>
-    <div class="note">*Live week-${cw} points from ESPN, for entries whose picks are loaded. Official weekly scores replace them once the commissioner posts totals.${showBowls ? ' Bowls*: graded here from the bowl picks loaded so far (– = none loaded); the commissioner\'s bowl totals replace them. Season = weeks + bowls, the league\'s Guru Season total.' : ''}</div>
+    <div class="note" id="thExplain"></div>
+    <div class="note">* = not official yet (live, or graded here); the commissioner's totals replace it. Tap #, Back, Pctl${showBowls && !seasonOk ? ' or Bowls*' : ''} for what they mean.</div>
     ${aroundTheLeague()}
     ${title('How the family stacks up')}
     <div class="grid two">
@@ -832,7 +878,13 @@ function viewH2H() {
   const sub = yr === 'all' ? `Every season on file plus this one (${[...yrs].reverse().join(', ')} and now). Tap a record for the rivalry card`
     : yr === 'now' ? 'Weekly score records this season. Read across: row vs column. Tap a record for the rivalry card, or a name for that person'
     : `Weekly score records in ${yr}, rebuilt from the commissioner's files. Tap a record for the rivalry card`;
+  const how = howTo('h2h', 'ℹ️ How to read Head to Head', [
+    `Each box is a week-by-week record between two people. <b>Read across the row</b>: "3–1" means the row's person outscored the column's person in 3 weeks and was outscored in 1. <b>Green</b>: the row leads; <b>red</b>: the row trails.`,
+    `Only weeks when both people played count. The buttons switch between this season, past seasons and all-time (* = a season we only have part of).`,
+    `Tap a record for the rivalry card: what decides it this week, and their history. Tap a name for that person's card.`,
+  ], 'h2h');
   $('#main').innerHTML = `${title('Head to head', sub)}
+    ${how}
     <div class="filters">${chips}${S.ctx ? '' : '<span class="muted" style="font-size:12.5px">Loading past seasons…</span>'}</div>
     <div class="panel tbl-wrap"><table class="matrix"><thead><tr><th class="rh"></th>${famList.map(f => `<th class="ch"><button type="button" class="ch-btn" data-member="${f.key}" title="Open ${esc(f.short)}'s card">${avatar(f)}<span class="ch-name">${esc(f.short)}</span></button></th>`).join('')}</tr></thead>
     <tbody>${famList.map(a => `<tr><th class="rh">${who(a)}</th>${famList.map(b => cell(a, b)).join('')}</tr>`).join('')}
@@ -965,7 +1017,13 @@ function styleCard(e) {
 function viewLab() {
   const E = entries().filter(e => e.picks);
   if (!S.ctx) ensureHistory().then(() => { if (S.tab === 'lab' && !$('.modal')) render(); }).catch(() => {});
+  const how = howTo('lab', 'ℹ️ How to read the Pick Lab', [
+    `Everything here is an <b>estimate</b>, not the pool's scoring. Cover chances come from betting lines and live scores; win odds come from playing out the rest of the week 5,000 times.`,
+    `A 30% chance happens about 1 time in 3, so the favorite to win the week often doesn't.`,
+    `<b>Usual</b> means that person's habits over past seasons. How someone picks carries over from year to year; how they scored doesn't, so past results are trivia, not a forecast.`,
+  ], 'lab');
   $('#main').innerHTML = `${title('Pick Lab', `Week ${S.week.week}: what everyone's betting on, and how the numbers see it`)}
+    ${how}
     ${raceSection()}
     ${leagueSection()}
     ${title('Storylines')}<div class="grid two">${insights(E)}</div>
@@ -1178,9 +1236,13 @@ function viewBowls() {
     <p class="note">${decided.toLocaleString()} of ${total.toLocaleString()} points decided so far (${Math.round(100 * decided / total)}%). Tap a block for that game.</p></div>`;
 
   $('#main').innerHTML = `${title(`Bowl pool ${B.season}–${String(B.season + 1).slice(2)}`, `${B.games.length} games · ${first ? etShort(first) : ''} – ${last ? etShort(last) : ''} · ${total.toLocaleString()} points in all`)}
-    <details class="panel insight how" ${Object.keys(B.picks || {}).length ? '' : 'open'}><summary><h3 style="display:inline">🏈 How the bowl pool works</h3></summary>
-      <p>Pick a side in every bowl game against the commissioner's bowl spread. <b>Each game is worth its number in points</b>: game #1 is worth 1, game #${B.games.length} is worth ${B.games.length}. Nothing gets ranked. ${tbG ? `The tiebreaker is total points in #${tbG.no}, the ${esc(tbG.bowl)}${tbG.lined ? ` (${esc(tbG.fav)} v ${esc(tbG.dog)})` : ''}.` : ''}</p>
-      <p>${lockNote} Lines for the later playoff games come out as the playoff goes on. Bowl points are added to weekly points for the league's season (Guru Season) standings.</p></details>
+    ${howTo('bowls', '🏈 How the bowl pool works', [
+      `Pick a side in every bowl game against the commissioner's bowl spread. <b>Each game is worth its number in points</b>: game #1 is worth 1, game #${B.games.length} is worth ${B.games.length}. Nothing gets ranked. ${tbG ? `The tiebreaker is total points in #${tbG.no}, the ${esc(tbG.bowl)}${tbG.lined ? ` (${esc(tbG.fav)} v ${esc(tbG.dog)})` : ''}.` : ''}`,
+      `${lockNote} Lines for the later playoff games come out as the playoff goes on.`,
+      `<b>The ladder</b> below is everyone's bowl card, one row per person: the wider the block, the more that game is worth.`,
+      leagueTable().bowlFull ? "Bowl points are added to weekly points for the league's season (Guru Season) standings, shown in the Season column on Standings."
+        : "Bowl points are added to weekly points for the league's season (Guru Season) standings. Until the commissioner's bowl results are loaded, the family's bowl points are <b>provisional</b> and don't change anyone's Standings rank.",
+    ], 'bowls')}
     ${B.stages?.length ? `<div class="panel insight" style="margin-top:12px"><h3>⏰ Picks due</h3><div class="stages">${stages}</div><div class="dl-grid">${famStatus}</div><p class="note">${lockNote}</p></div>` : ''}
     ${title('Family bowl scoreboard', leagueIn ? `Ranks among the ${nEntries} bowl entries loaded · tap anyone for all ${B.games.length} picks` : `Tap anyone for all ${B.games.length} picks`)}
     <div class="grid fam">${cards}</div>
@@ -1269,17 +1331,17 @@ function bowlBracket() {
 function bowlSeasonPanel() {
   const T = leagueTable(); if (!T.rows.length) return '';
   const withB = T.rows.map(r => ({ r, b: bowlPointsFor(r.name) }));
-  const known = withB.filter(x => x.b).length, full = known >= 0.8 * T.rows.length;
+  const known = T.bowlKnown, full = T.bowlFull;
   const tot = x => x.r.total + (x.b?.pts || 0);
   const rk = ranks(withB.map(tot));
   const famRows = withB.map((x, i) => ({ ...x, srank: rk[i] })).filter(x => x.r.f);
   const hist = (() => { try { const h = S.hist?.[Math.max(...Object.keys(S.hist || {}).map(Number))]; return h?.bowls ? { max: h.bowls.maxPoints, top: Math.max(...h.entries.map(e => e.total || 0)), yr: h.season } : null; } catch { return null; } })();
   return `<div class="panel insight"><h3>➕ Weeks + bowls = the season</h3>
     <p>The league's season standings (Guru Season) add bowl points to weekly points, and the bowl pool is worth ${bowlTotal(S.bowls).toLocaleString()} points: about as much as a whole regular season.${hist ? ` In ${hist.yr} it was worth ${hist.max.toLocaleString()}; the best weekly total was ${hist.top}.` : ''}</p>
-    <div class="tbl-wrap"><table class="mt"><thead><tr><th class="l">Name</th><th>Weeks 1–${T.weeks}</th><th>Bowls</th><th>Season</th><th>${full ? 'Rank' : ''}</th></tr></thead><tbody>
+    <div class="tbl-wrap"><table class="mt"><thead><tr><th class="l">Name</th><th>Weeks 1–${T.weeks}</th><th>Bowls${full ? '' : '*'}</th><th>Season${full ? '' : '*'}</th><th>${full ? 'Rank' : ''}</th></tr></thead><tbody>
     ${famRows.sort((a, b) => tot(b) - tot(a)).map(x => `<tr class="clickable" data-bmember="${x.r.f.key}"><td class="l">${avatar(x.r.f, 'sm')} ${esc(x.r.f.short)}</td><td class="num">${x.r.total}</td><td class="num">${x.b ? x.b.pts + (x.b.official ? '' : '<span class="muted">*</span>') : '<span class="muted">–</span>'}</td><td class="num"><b>${tot(x)}</b></td>
       <td class="num">${full ? `#${x.srank} <span class="${x.srank < x.r.rank ? 'up' : x.srank > x.r.rank ? 'dn' : 'muted'}">${x.srank < x.r.rank ? '▲' + (x.r.rank - x.srank) : x.srank > x.r.rank ? '▼' + (x.srank - x.r.rank) : '–'}</span>` : ''}</td></tr>`).join('')}</tbody></table></div>
-    <p class="note">*Graded here from the bowl picks; the commissioner's totals replace these. ${full ? 'Arrows compare with the weeks-only rank.' : `Season ranks show once most of the league's bowl picks are loaded (${known} of ${T.rows.length} so far).`} Standings has the same Bowls and Season columns.</p></div>`;
+    <p class="note">*Graded here from the bowl picks; the commissioner's totals replace these. ${full ? 'Arrows compare with the weeks-only rank.' : `Provisional: only ${known} of ${T.rows.length} league entries have bowl points loaded, so this compares the family only. League season ranks show once the commissioner's bowl results (or most of the league's bowl picks) are loaded.`}${full ? ' Standings has the same Bowls and Season columns.' : ''}</p></div>`;
 }
 
 // ---------- bowl cards ----------
